@@ -218,19 +218,12 @@ def label(name, args, result):
     return f'{what} (failed: {err})' if err else what
 
 
-PROMPT = """VIEWING THE 3D VIEWPORT
-- You have `capture_viewport` to take rendered screenshots of the active 3D viewport from standard camera angles
-  (`"iso"`, `"front"`, `"back"`, `"top"`, `"bottom"`, `"left"`, `"right"`, or `"current"`).
-- Use it when a visual look at the existing model helps clarify orientation, shape, or how a new part should fit."""
-
-
 class ViewToolkit(BaseToolkit):
     """Viewport screenshot capture for vision-capable models."""
     id = 'view'
     name = 'Viewport capture'
     order = 15
     needs = ('images',)
-    prompt = PROMPT
 
     def tools(self):
         return [dict(t) for t in TOOL_SPECS]
@@ -243,3 +236,12 @@ class ViewToolkit(BaseToolkit):
 
     def label(self, name, args, result):
         return label(name, args, result)
+
+    def review(self, ctx):
+        views = ['iso', 'front', 'right', 'top']
+        res = capture_viewport(ctx, {'views': views})
+        return {
+            'name': 'capture_viewport',
+            'label': label('capture_viewport', {'views': views}, res),
+            'images': res.get('images') or [],
+        }

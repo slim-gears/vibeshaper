@@ -96,6 +96,15 @@ def summary(toolkit: BaseToolkit, ctx: ToolContext) -> str:
         return ''
 
 
+def review(toolkit: BaseToolkit, ctx: ToolContext) -> Optional[dict]:
+    """The toolkit's snapshot for a review request (None if it has none or it fails)."""
+    try:
+        res = toolkit.review(ctx)
+        return res if isinstance(res, dict) else None
+    except Exception:
+        return None
+
+
 def _auto_discover():
     global _discovered
     if _discovered:
@@ -122,4 +131,4 @@ def _auto_discover():
 _auto_discover()
 
 __all__ = ['BaseToolkit', 'ToolContext', 'ToolError', 'register_toolkit', 'unregister_toolkit', 'get_toolkit',
-           'get_all_toolkits', 'usable', 'specs', 'owner', 'prompt', 'run', 'label', 'summary']
+           'get_all_toolkits', 'usable', 'specs', 'owner', 'prompt', 'run', 'label', 'summary', 'review']

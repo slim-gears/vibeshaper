@@ -1,0 +1,12 @@
+{
+  "name": "vibeshaper",
+  "version": "0.10.0",
+  "description": "Connect to Autodesk Fusion 360 via the VibeShaper MCP server and DSL skill: inspect 3D designs, capture viewport screenshots, and build parametric CAD parts and assemblies.",
+  "author": {
+    "name": "Denisiry",
+    "url": "https://github.com/slim-gears/vibeshaper"
+  },
+  "homepage": "https://github.com/slim-gears/vibeshaper",
+  "repository": "https://github.com/slim-gears/vibeshaper",
+  "license": "MIT"
+}

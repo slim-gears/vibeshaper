@@ -284,10 +284,14 @@ def _occ_info(ctx, occ):
     except Exception:
         pass
     comp = occ.component
-    return {'id': ctx.refs.id_for('occurrence', _token(occ)), 'name': occ.name, 'component': comp.name,
-            'position': pos, 'visible': _visible(occ),
-            'children': len(_items(_get(occ, 'childOccurrences'))),
-            'bodies': len(_items(comp.bRepBodies))}
+    out = {'id': ctx.refs.id_for('occurrence', _token(occ)), 'name': occ.name, 'component': comp.name,
+           'position': pos, 'visible': _visible(occ),
+           'children': len(_items(_get(occ, 'childOccurrences'))),
+           'bodies': len(_items(comp.bRepBodies))}
+    bb = _bbox(occ)
+    if bb:
+        out['bbox'] = bb
+    return out
 
 
 def _body_info(ctx, body):
@@ -455,6 +459,9 @@ def get_component(ctx, args):
            'timeline_features': features}
     if occ is not None:
         out.update(id=args.get('id'), occurrence=occ.name)
+        bb = _bbox(occ)
+        if bb:
+            out['bbox'] = bb
     else:
         out['id'] = 'root'
     return out

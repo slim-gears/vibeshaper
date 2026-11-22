@@ -1,37 +1,62 @@
 ---
 name: vibeshaper-dsl
 description: >-
-  Generate, edit, or validate VibeShaper Fusion 360 CAD DSL JSON designs (parametric parts,
-  multi-component assemblies, standard hardware shapes, and BOMs). Use when the user asks to
-  create or modify a VibeShaper JSON design.
+  Design, inspect, validate, and build parametric 3D CAD parts, assemblies, and BOMs in Autodesk
+  Fusion 360 using the VibeShaper JSON DSL and the vibeshaper-fusion360 MCP server. Use when the
+  user asks to create, modify, inspect, or review a 3D CAD design or VibeShaper JSON file.
 ---
 
-# VibeShaper DSL JSON Generator
+# VibeShaper Fusion 360 CAD & DSL Skill
 
-Generate valid, parametric VibeShaper CAD DSL JSON directly from `DSL_SPEC.md`, whose Sketch Entities, Timeline Operations, and Shape plugin sections are auto-generated from the live plugins.
+Design, validate, build, and visually verify parametric 3D CAD models in Autodesk Fusion 360 using the VibeShaper JSON DSL and the `vibeshaper-fusion360` MCP tools.
 
 ## Authoritative Specification (Self-Contained)
 
-- **Local checkout (preferred when inside the repo):** `VibeShaper/DSL_SPEC.md`
-- **Live DSL Spec (GitHub raw, when outside the repo):** `https://raw.githubusercontent.com/slim-gears/vibeshaper/main/DSL_SPEC.md`
+- **Via MCP tool (when `vibeshaper-fusion360` MCP is active):** Call `get_dsl_spec` (or read resource `vibeshaper://spec/dsl`).
+- **Local checkout (when inside the repo):** `VibeShaper/DSL_SPEC.md`
+- **Live DSL Spec (GitHub raw, when outside the repo without MCP):** `https://raw.githubusercontent.com/slim-gears/vibeshaper/main/DSL_SPEC.md`
 
-> **Do NOT explore source or unrelated files:** `DSL_SPEC.md` is auto-generated from all registered `features/`, `features/entities/`, and `shapes/` plugins and is 100% self-contained (including every shape macro's keys, presets, coordinate frame, and edge selector options). Do **not** list directories or read `VibeShaper/*.py`, `features/*.py`, `shapes/*.py`, `examples/*.json`, or unrelated `.json` files in the workspace unless the user explicitly asks to inspect or edit them.
+> **Do NOT explore source or unrelated files:** `DSL_SPEC.md` (and `get_dsl_spec`) is auto-generated from all registered `features/`, `features/entities/`, and `shapes/` plugins and is 100% self-contained (including every shape macro's keys, presets, coordinate frame, and edge selector options). Do **not** list directories or read `VibeShaper/*.py`, `features/*.py`, `shapes/*.py`, `examples/*.json`, or unrelated `.json` files in the workspace unless the user explicitly asks to inspect or edit them.
 
-## Workflow
+## Live Fusion 360 MCP Workflow (`vibeshaper-fusion360`)
 
-1. **Read `DSL_SPEC.md` once:** Read local `VibeShaper/DSL_SPEC.md` (or fetch `https://raw.githubusercontent.com/slim-gears/vibeshaper/main/DSL_SPEC.md` if outside the repo) to check the top-level keys, feature `"op"`s, sketch entity types, shape macros, coordinate conventions, and BOM rules.
+When the `vibeshaper-fusion360` MCP tools are available, interact directly with the active Fusion 360 session:
+
+1. **Inspect the active 3D design & context:**
+   - Call `get_overview` or `get_current_dsl` to inspect the active document, user selections, parameters, and current VibeShaper JSON DSL.
+   - Use `list_components`, `get_component`, `list_bodies`, `get_body`, `list_sketches`, `get_sketch`, `get_timeline`, `get_feature`, `list_parameters`, `find`, `get_selection`, and `measure` when designing a part that mates with existing bodies in the open document.
+2. **Fast parameter tweaks:**
+   - If the user only wants to adjust dimensions of the currently built VibeShaper part, call `set_parameter` directly instead of rebuilding from scratch.
+3. **Validate & build in Fusion 360:**
+   - Call `validate_dsl` to verify JSON schema, sketch references, and parameter unit expressions.
+   - Call `build_dsl` to build the design in Fusion 360 inside an atomic transaction (`new_chat: false` to update the active part, or `new_chat: true` to create a separate component). If a CAD operation fails, Fusion automatically rolls back and returns the exact kernel error — fix the DSL and call `build_dsl` again.
+4. **Visual verification via 3D viewport capture:**
+   - After `build_dsl` succeeds, call `capture_viewport` with `views: ["iso", "front", "right", "top"]` to inspect the rendered 3D model.
+   - Check that all bodies are properly connected, holes/cuts penetrate as intended, and proportions match the user's request. If you spot any geometric defect, refine the DSL and call `build_dsl` again.
+
+## Parametric Design Rules
+
+1. **Read `DSL_SPEC.md` / `get_dsl_spec` once:** Check top-level keys, feature `"op"`s, sketch entity types, shape macros, coordinate conventions, and BOM rules.
 2. **Design parametrically:**
    - Put every meaningful dimension and count in `"parameters"` with explicit units (`"40 mm"`, `"45 deg"`, `"4"`).
-   - Keep `"timeline"` steps minimal and ordered cleanly; prefer documented shape `"op"`s (`bolt_hole`, `vent_grid`, `spur_gear`, `tslot_profile`, bought parts) over hand-drawn geometry where appropriate.
+   - Keep `"timeline"` steps clean and well-structured, but **never sacrifice geometric fidelity or cross-section sampling density** to save steps; prefer documented shape `"op"`s (`bolt_hole`, `vent_grid`, `spur_gear`, `tslot_profile`, bought parts) over hand-drawn geometry where appropriate.
+   - **Preserve dimensional homogeneity in `sin`/`cos` expressions:** Always multiply `sin(...)` / `cos(...)` directly by a length parameter in `"parameters"` (e.g., `"dx": "r * cos(angle)"`) rather than defining standalone unitless trig parameters (`"nx": "cos(angle)"`), which the DSL unit inference may treat as `mm` and fail on `mm * mm`. Include a count keyword (`_num`, `_qty`, `_count`) in unitless decimal parameter names (e.g. `"turns_num": "1.65"`).
    - For multi-part designs (e.g. a box and lid, or an assembly), define each part in `"components"` and position them via `"instances"` rather than building everything in the root timeline.
-3. **Include BOM metadata when helpful:**
+3. **Verify geometry, continuity, and physical constraints before writing JSON:**
+   - **Match operations to surface topology (no flat-clipping shortcuts):** Every operation has an intrinsic coordinate frame (`extrude` is linear, `coil` is constant-radius cylindrical, `revolve` is axisymmetric). Never force a constant-radius or planar primitive directly onto a variable-radius or doubly-curved surface:
+     - *Contoured / twisted / helical features on variable-radius surfaces* (e.g. sinusoidal ribs, flutes, or faded channels): Draw the true contoured cross-section (`profile` with `spline` points at valley, mid, and crest radii) across enough intermediate `loft` offset planes (angular step $\le 30^\circ$ between sections, plus dedicated sections across fade/transition zones) so the loft hugs the curved surface without chordal dipping (`cos(Δθ/2)`) inside the core body. Never approximate rounded/contoured ribs by extruding or lofting flat blocks and shaving their tops off with a `revolve` envelope cut, which produces flat-topped facets and sharp steps.
+     - *Flush-trimmed slots or flat-crested fins*: Intersecting orthogonal operations (e.g. patterning a tool body and trimming with bounding envelope and inner cavity cuts) is appropriate only when the outer surface of the feature is genuinely meant to be flush with an axisymmetric surface of revolution.
+   - **Maintain form continuity ($C^0$/$C^1$) across mating parts:** Adjacent components that share an outer silhouette must share exact boundary parameters and matching tangent slopes at their seam rather than stacking mismatched primitives.
+   - **Enforce fabrication limits upfront:** Respect the target manufacturing process (e.g. for 3D printing, split parts exceeding a standard ~220–250 mm build plate into repeatable modular `"components"` with joining/routing features).
+   - **Drive interfaces from reference hardware:** When designing around off-the-shelf components not covered by built-in shape macros, model their critical envelope and mounting features as reference `"components"` (`"whole": true` in `"bom"`) and derive all mating bores, counterbores, and clearances parametrically from them.
+4. **Include BOM metadata when helpful:**
    - Set `"material"` on custom fabricated `"components"`.
    - On `bolt_hole` joints, add `"screw"` on **one side of the joint only** to avoid double-counting fasteners.
    - Add explicit `"bom"` entries (with `"whole": true` if a component represents a purchased part) when needed.
-4. **Validate via CLI (never by reading Python code):**
+5. **Validate before presenting:**
    - Ensure the output is strict JSON (no comments, no trailing commas).
-   - If a local `VibeShaper` checkout and Python are available, run a single validation command on your generated JSON:
+   - Prefer `validate_dsl` (or `build_dsl` when building live in Fusion 360) via the `vibeshaper-fusion360` MCP server.
+   - If running offline without MCP and a local `VibeShaper` checkout and Python are available, run a single validation command on your generated JSON:
      ```powershell
      python -c "import sys, json; sys.path.insert(0, 'VibeShaper'); import dsl, bom; d = json.load(open('design.json', encoding='utf-8')); dsl.validate(d); bom.collect(d); print('ok')"
      ```
-5. **Present the result:** Save the `.json` file if requested and output clean, ready-to-paste JSON for the VibeShaper panel in Fusion 360.

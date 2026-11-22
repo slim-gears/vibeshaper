@@ -22,7 +22,7 @@ import traceback
 import adsk.core
 import adsk.fusion
 
-from . import bom, chat, dsl, features, llm, providers, shapes, userdata
+from . import bom, chat, dsl, features, llm, providers, services, shapes, userdata
 from . import tools as toolbox
 
 def _reload_plugins(package):
@@ -58,11 +58,13 @@ importlib.reload(dsl)  # pick up edits on add-in Stop/Run without restarting Fus
 importlib.reload(bom)
 importlib.reload(userdata)
 _reload_providers()
+_reload_plugins(services)
 _reload_plugins(toolbox)
 importlib.reload(llm)
 importlib.reload(chat)
 
 CMD_ID = 'VibeShaper_Generate'
+INSERT_ID = 'VibeShaper_Insert'
 BUILD_ID = 'VibeShaper_Build'
 PALETTE_ID = 'VibeShaper_Palette'
 EVENT_ID = 'VibeShaper_Result'
@@ -72,6 +74,8 @@ SAVE_EVENT_ID = 'VibeShaper_Save'
 TOOL_EVENT_ID = 'VibeShaper_Tool'  # the worker asks the main thread to run a tool
 TOOL_TIMEOUT = 30
 PANEL_ID = 'SolidCreatePanel'
+INSERT_PANEL_ID = 'InsertPanel'
+DSL_FILE_FILTER = 'VibeShaper Designs (*.vshaper;*.vibeshaper;*.json);;JSON files (*.json);;All files (*.*)'
 # auto_fix: automatic fixes after a failed build; default_mode: where new chats build
 GENERAL_DEFAULTS = {'theme': 'system', 'auto_fix': 2, 'default_mode': 'component'}
 THEMES = ('system', 'light', 'dark')
@@ -120,16 +124,23 @@ def _provider_entry(prov, saved=None):
     }
 
 
+def _service_entry(svc, saved=None):
+    saved = saved if isinstance(saved, dict) else {}
+    return {'values': services.clean_values(svc.get_settings_schema(), saved.get('values') or {})}
+
+
 def _load_settings():
     all_provs = providers.get_all_providers()
+    all_svcs = services.get_all_services()
     s = {
         'version': SETTINGS_VERSION,
         'general': dict(GENERAL_DEFAULTS),
         'selection': {'provider': all_provs[0].id if all_provs else None},
         'providers': {p.id: _provider_entry(p) for p in all_provs},
+        'services': {sv.id: _service_entry(sv) for sv in all_svcs},
     }
     try:
-        saved = json.loads(SETTINGS.read_text())
+        saved = json.loads(SETTINGS.read_text(encoding='utf-8'))
     except Exception:
         return s
     if not isinstance(saved, dict) or saved.get('version') != SETTINGS_VERSION:
@@ -140,6 +151,9 @@ def _load_settings():
         prov = providers.get_provider(pid)
         # keep entries of providers that aren't installed right now, untouched
         s['providers'][pid] = _provider_entry(prov, entry) if prov else entry
+    for sid, entry in (saved.get('services') or {}).items():
+        svc = services.get_service(sid)
+        s['services'][sid] = _service_entry(svc, entry) if svc else entry
     sel = (saved.get('selection') or {}).get('provider')
     if (sel in s['providers'] and providers.get_provider(sel)) if sel else False:
         s['selection']['provider'] = sel
@@ -166,7 +180,7 @@ def _general():
 
 def _save_settings(s):
     try:
-        SETTINGS.write_text(json.dumps(s, indent=1))
+        SETTINGS.write_text(json.dumps(s, indent=1), encoding='utf-8')
     except Exception:
         pass
 
@@ -335,12 +349,28 @@ def _busy():
     return bool(_job.get('active'))
 
 
+def _services_view():
+    s = _load_settings()
+    out = []
+    for sv in services.get_all_services():
+        entry = (s.get('services') or {}).get(sv.id) or _service_entry(sv)
+        st = sv.status(entry['values'])
+        out.append({
+            'id': sv.id, 'name': sv.name,
+            'schema': [f.to_view() for f in sv.get_settings_schema()],
+            'values': entry['values'],
+            'status': st,
+        })
+    return out
+
+
 def _emit_state():
     store = _store()
     c = store.ensure_active() if store else None
     provs, active = _providers_view()
     _emit({'type': 'state', 'chats': store.summaries() if store else [],
            'chat': c.to_view() if c else None, 'providers': provs,
+           'services': _services_view(),
            'active_provider': active, 'general': _general(), 'busy': _busy(),
            'has_design': store is not None, 'components': _components_allowed()})
 
@@ -448,8 +478,12 @@ def _job_target():
     return c, t
 
 
-def _finish_job():
+def _finish_job(service_result=None):
     _job['active'] = False
+    slot = _job.pop('service_slot', None)
+    if slot is not None:
+        slot['result'] = service_result or {'ok': False, 'error': 'Build did not complete.'}
+        slot['event'].set()
 
 
 def _fail_turn(c, t, err):
@@ -457,7 +491,7 @@ def _fail_turn(c, t, err):
     t['error'] = err
     if t.get('kind') == 'model':
         c.rollback_model_request(t)
-    _finish_job()
+    _finish_job({'ok': False, 'error': err})
     _save_store_later()
     _emit_chat(c)
 
@@ -577,17 +611,165 @@ def _tool_context(toolkit, design, store):
     return toolbox.ToolContext(_app(), design, state)
 
 
+def _service_main_call(op, payload=None, timeout=TOOL_TIMEOUT):
+    """Marshal a service request from a background thread onto Fusion's main thread and wait for the result."""
+    key = next(_tool_keys)
+    slot = {'event': threading.Event(), 'result': None}
+    _tool_waits[key] = slot
+    req = {'key': key, 'service_op': op, 'payload': dict(payload or {})}
+    _app().fireCustomEvent(TOOL_EVENT_ID, json.dumps(req))
+    end = time.time() + timeout
+    while not slot['event'].wait(0.05):
+        if time.time() > end:
+            _tool_waits.pop(key, None)
+            return {'error': 'Fusion 360 did not answer in time.'}
+    return slot['result']
+
+
+def _handle_service_op(op, payload, slot):
+    """Main thread: execute a service host operation. Return (result, defer_slot_signal)."""
+    design, store = _active_design(), _store()
+    if op == 'tool':
+        if not design:
+            return {'error': 'No Fusion 360 design is open.'}, False
+        name = str(payload.get('name') or '')
+        targs = payload.get('args') if isinstance(payload.get('args'), dict) else {}
+        local_kits = [k for k in toolbox.get_all_toolkits() if getattr(k, 'main_thread', True)]
+        kit = toolbox.owner(name, local_kits)
+        if not kit:
+            return {'error': f'There is no tool called "{name}".'}, False
+        res = toolbox.run(kit, name, targs, _tool_context(kit, design, store))
+        _save_store_later()
+        return res, False
+    if op == 'get_current_dsl':
+        if not design or not store:
+            return {'error': 'No Fusion 360 design is open.'}, False
+        c = store.active()
+        v = c.current_version() if c else None
+        if not c or not v:
+            return {'error': 'There is no built VibeShaper design in the active chat yet.'}, False
+        return {
+            'ok': True, 'chat_id': c.id, 'title': c.title,
+            'version': v['n'], 'placement': v.get('placement'),
+            'feature_count': v.get('feature_count', 0),
+            'parameters': v['dsl'].get('parameters', {}),
+            'dsl': v['dsl'],
+        }, False
+    if op == 'set_parameter':
+        if _busy():
+            return {'error': 'Wait for the current build to finish.'}, False
+        if not design or not store:
+            return {'error': 'No Fusion 360 design is open.'}, False
+        c = store.active()
+        v = c.current_version() if c else None
+        if not c or not v:
+            return {'error': 'There is no built design yet.'}, False
+        name, expr = str(payload.get('name') or ''), str(payload.get('expression') or '').strip()
+        fusion_name = v.get('param_map', {}).get(name, name)
+        p = design.userParameters.itemByName(fusion_name)
+        if not p:
+            return {'error': f'Parameter "{fusion_name}" is not in the design.'}, False
+        if not design.unitsManager.isValidExpression(expr, p.unit):
+            return {'error': f'"{expr}" is not a valid {p.unit or "number"} expression.'}, False
+        p.expression = expr
+        d = c.set_param_in_current(name, expr)
+        _save_store()
+        _emit_chat(c)
+        if name in dsl.placement_parameters(v['dsl']):
+            t = c.add_assistant_turn('json')
+            _new_job(c, t, provider_id='-', model='', messages=None, dsl=json.loads(json.dumps(d)),
+                     replace=True, service_slot=slot)
+            _emit_chat(c)
+            _prepare_build(c, t, confirmed=True)
+            return None, True
+        return {'ok': True, 'name': name, 'expression': expr, 'version': v['n']}, False
+    if op == 'get_bom':
+        if not design or not store:
+            return {'error': 'No Fusion 360 design is open.'}, False
+        return _bom_payload(), False
+    if op == 'build_dsl':
+        if _busy():
+            return {'ok': False, 'error': 'VibeShaper is currently busy with another build.'}, False
+        if not design or not store:
+            return {'ok': False, 'error': 'Open a Fusion 360 design first.'}, False
+        raw = payload.get('dsl')
+        text = raw if isinstance(raw, str) else json.dumps(raw)
+        try:
+            d = _parse_dsl(text)
+        except Exception as e:
+            return {'ok': False, 'error': f'DSL validation failed: {e}'}, False
+        c = store.new_chat() if payload.get('new_chat') else store.ensure_active()
+        if payload.get('mode') in BUILD_MODES:
+            c.target['mode'] = payload['mode']
+        c.add_user_turn(json.dumps(d))
+        t = c.add_assistant_turn('json')
+        _new_job(c, t, provider_id='-', model='', messages=None, dsl=d, replace=True, service_slot=slot)
+        _emit_chat(c)
+        _prepare_build(c, t, confirmed=True)
+        return None, True
+    return {'error': f'Unknown service operation "{op}".'}, False
+
+
+def _validate_dsl_any(raw):
+    try:
+        d = json.loads(raw) if isinstance(raw, str) else json.loads(json.dumps(raw))
+        dsl.validate(json.loads(json.dumps(d)))
+        steps = len(d.get('timeline') or []) + sum(len(c.get('timeline') or []) for c in d.get('components') or [])
+        return {'valid': True, 'steps': steps, 'parameters': len(d.get('parameters') or {})}
+    except Exception as e:
+        return {'valid': False, 'error': str(e)}
+
+
+def _service_host():
+    local_kits = [k for k in toolbox.get_all_toolkits() if getattr(k, 'main_thread', True)]
+    return services.ServiceHost(
+        tools=lambda: toolbox.specs(local_kits),
+        run_tool=lambda name, args: _service_main_call('tool', {'name': name, 'args': args}),
+        dsl_spec=lambda: llm.SYSTEM,
+        validate_dsl=_validate_dsl_any,
+        build_dsl=lambda raw, new_chat=False, mode=None: _service_main_call(
+            'build_dsl', {'dsl': raw, 'new_chat': bool(new_chat), 'mode': mode}, timeout=60),
+        get_current_dsl=lambda: _service_main_call('get_current_dsl'),
+        set_parameter=lambda name, expr: _service_main_call('set_parameter', {'name': name, 'expression': expr}),
+        get_bom=lambda: _service_main_call('get_bom'),
+        log=_log,
+    )
+
+
+def _start_services():
+    s = _load_settings()
+    host = _service_host()
+    for sv in services.get_all_services():
+        entry = (s.get('services') or {}).get(sv.id) or _service_entry(sv)
+        try:
+            sv.apply(entry['values'], host)
+        except Exception as e:
+            _log(f'VibeShaper: service {sv.id} apply error: {e}')
+
+
+def _stop_services():
+    for sv in services.get_all_services():
+        try:
+            sv.stop()
+        except Exception:
+            pass
+
+
 class _ToolRequest(adsk.core.CustomEventHandler):
-    """Main thread: run a tool for the worker and record it on the turn."""
+    """Main thread: run a tool for the worker or a service plugin and record it on the turn."""
 
     def notify(self, args):
         result = {'error': 'The tool could not run.'}
         slot = None
+        defer = False
         try:
             r = json.loads(args.additionalInfo)
             slot = _tool_waits.pop(r.get('key'), None)
             if slot is None:
                 return  # the worker gave up (stopped or timed out)
+            if 'service_op' in r:
+                result, defer = _handle_service_op(r['service_op'], r.get('payload') or {}, slot)
+                return
             name, targs = r.get('name', ''), r.get('args') or {}
             design, store = _active_design(), _store()
             if r.get('job') != _job.get('id'):
@@ -607,7 +789,7 @@ class _ToolRequest(adsk.core.CustomEventHandler):
         except Exception:
             _log('VibeShaper: tool error\n' + traceback.format_exc())
         finally:
-            if slot is not None:
+            if slot is not None and not defer:
                 slot['result'] = result
                 slot['event'].set()
 
@@ -655,6 +837,16 @@ class _Result(adsk.core.CustomEventHandler):
                 return
             if 'error' in r:
                 _fail_turn(c, t, r['error'])
+                return
+            cur = c.current_version()
+            if t.get('review') and cur and cur.get('dsl') == r['dsl']:
+                c.commit_model_success(t, r['dsl'])
+                t.update(status='done', version=cur['n'], unchanged=True)
+                _log(f'VibeShaper: reviewed v{cur["n"]} (no changes needed)')
+                _log_transcript(r['dsl'], None)
+                _finish_job()
+                _save_store_later()
+                _emit_chat(c)
                 return
             _job['dsl'] = r['dsl']
             _log('VibeShaper DSL:\n' + json.dumps(r['dsl']))
@@ -790,7 +982,6 @@ class _BuildExecute(adsk.core.CommandEventHandler):
             _job['build_failed_handled'] = True
             err = traceback.format_exc()
             args.executeFailed = True  # Fusion rolls back the whole command, including the delete
-            args.executeFailedMessage = err
             # Not the design's fault: asking the model to "fix" these would only waste attempts.
             if isinstance(sys.exc_info()[1], dsl.ComponentsNotAllowed):
                 _handle_build_failure(err, heal=False, title='This document holds one component (a Part Design), '
@@ -816,7 +1007,10 @@ class _BuildExecute(adsk.core.CommandEventHandler):
             c.note_manual_design(d)
         _log(f'VibeShaper: built v{v["n"]} (attempt {_job.get("builds", 0) + 1})')
         _log_transcript(d, None)
-        _finish_job()
+        _finish_job({
+            'ok': True, 'chat_id': c.id, 'title': c.title, 'version': v['n'],
+            'replaced': replaced, 'feature_count': v['feature_count'], 'placement': placement,
+        })
         _save_store_later()
         _emit_chat(c)
         if _bom_target.get('chat_id') in (None, c.id):
@@ -870,7 +1064,11 @@ def _handle_build_failure(err, heal=True, title='Build failed'):
     # Self-healing: show the error to the model and ask for a corrected design.
     t.setdefault('attempts', []).append({'error': _short_error(err)})
     t['status'] = 'thinking'
-    _job['messages'].append({'role': 'assistant', 'content': json.dumps(_job.get('dsl', {}))})
+    assistant_msg = {'role': 'assistant', 'content': json.dumps(_job.get('dsl', {}))}
+    if _job['messages'] and _job['messages'][-1].get('role') == 'assistant':
+        _job['messages'][-1] = assistant_msg
+    else:
+        _job['messages'].append(assistant_msg)
     _job['messages'].append({'role': 'user', 'content': (
         f'The design produced an error in Autodesk Fusion 360:\n{err}\n'
         'Fix the error and output the complete corrected JSON DSL.')})
@@ -894,7 +1092,20 @@ def _component_name(c, d):
     return name[:40].strip() or 'VibeShaper part'
 
 
-def _start_model_turn(c, t, text):
+REVIEW_PROMPT = (
+    'Attached are 4 rendered viewport views (isometric, front, right, top) and the built geometry summary of the current design. '
+    'Carefully inspect both the images and the body bounding boxes against my request:\n'
+    '1. Disconnected or floating bodies: a single part must be 1 connected solid body, not separate floating bodies '
+    '(check that extrusions across a centered width w start at offset "-w / 2" with distance "w", not "+w / 2").\n'
+    '2. Missing cuts or holes: check that cuts starting on a top/offset face use a negative distance ("-t") into the body '
+    'rather than cutting into empty air, and that clips/clamps have a snap opening gap if needed.\n'
+    '3. Proportions, orientation, and feature alignment.\n'
+    'If anything is wrong, fix it and output the complete corrected JSON DSL; only output the current JSON DSL unchanged '
+    'if both the images and bounding boxes match the request.'
+)
+
+
+def _start_model_turn(c, t, text, review=False):
     s = _load_settings()
     prov_id = s['selection']['provider']
     prov = providers.get_provider(prov_id) if prov_id else None
@@ -912,14 +1123,35 @@ def _start_model_turn(c, t, text):
     if info is not None and not info.get('thinking'):
         think = False  # the provider says this model can't
     caps = _capabilities(info)
+    if review:
+        if info is not None and not info.get('images'):
+            return _fail_turn(c, t, f'{model} does not support image input. Pick a vision-capable model to review views.')
+        caps = set(caps) | {'images'}
     kits = toolbox.usable(caps)
-    use_tools = 'tools' in caps and bool(toolbox.specs(kits))
+    review_images = []
+    reviewed_kit_ids = set()
+    if review:
+        design, store = _active_design(), _store()
+        if design:
+            for k in kits:
+                snap = toolbox.review(k, _tool_context(k, design, store))
+                if not snap:
+                    continue
+                reviewed_kit_ids.add(k.id)
+                if snap.get('label'):
+                    t.setdefault('tools', []).append({'name': snap.get('name', k.id), 'label': snap['label']})
+                if isinstance(snap.get('images'), list):
+                    review_images.extend(snap['images'])
+    offer_kits = [k for k in kits if k.id not in reviewed_kit_ids]
+    use_tools = 'tools' in caps and bool(toolbox.specs(offer_kits))
     c.begin_model_request(text, t)
-    messages = c.model_messages(llm.system_prompt(tools=use_tools, notes=toolbox.prompt(kits) if use_tools else ''))
-    if not use_tools:
+    messages = c.model_messages(llm.system_prompt(tools=use_tools, notes=toolbox.prompt(offer_kits) if use_tools else ''))
+    if not use_tools or review:
         messages[-1] = dict(messages[-1], content=llm.with_design_context(messages[-1]['content'], _design_summary(kits)))
+    if review_images:
+        messages[-1] = dict(messages[-1], images=review_images)
     _new_job(c, t, provider_id=prov_id, values=values, model=model, think=think,
-             toolkits=[k.id for k in kits] if use_tools else [], messages=messages, replace=None)
+             toolkits=[k.id for k in offer_kits] if use_tools else [], messages=messages, replace=None)
     _save_store()
     _emit_chat(c)
     _start_worker()
@@ -977,8 +1209,21 @@ def _act_retry(data):
     t = c.turn(data.get('turn_id')) if c else None
     if not t or t.get('kind') != 'model' or not t.get('request'):
         return
-    t.update(status='thinking', thought='', attempts=[], error=None, chars=0)
-    _start_model_turn(c, t, t['request'])
+    t.update(status='thinking', thought='', attempts=[], error=None, chars=0, tools=[])
+    _start_model_turn(c, t, t['request'], review=bool(t.get('review')))
+
+
+def _act_review(_data):
+    if _busy():
+        return
+    design = _design()
+    store = _store()
+    c = store.active() if store else None
+    if not c or not c.current_version() or not design:
+        return _toast('Build a design first before reviewing')
+    c.add_user_turn('Review the current design views and fix any visual or geometric issues.')
+    t = c.add_assistant_turn('model', review=True)
+    _start_model_turn(c, t, REVIEW_PROMPT, review=True)
 
 
 def _act_stop(_data):
@@ -1020,6 +1265,51 @@ def _act_apply_json(data):
     except Exception as e:
         _toast(f'Can’t build this JSON: {e}')
         return
+    c.add_user_turn(json.dumps(d))
+    t = c.add_assistant_turn('json')
+    _start_json_turn(c, t, d)
+
+
+def _act_save_json(data):
+    text = str(data.get('text', '')).strip()
+    if not text:
+        return
+    try:
+        d = json.loads(text)
+        formatted = json.dumps(d, indent=2) + '\n'
+    except Exception:
+        d = {}
+        formatted = text
+    store = _store()
+    c = store.active() if store else None
+    raw_name = str(d.get('name') or (c.title if c else '') or 'part')
+    slug = ''.join(ch if ch.isalnum() or ch in '-_' else '-' for ch in raw_name.lower()).strip('-') or 'part'
+    ver = data.get('n') or (c.current if c else None)
+    suffix = f'-v{ver}' if ver else ''
+    ui = _app().userInterface
+    dlg = ui.createFileDialog()
+    dlg.title = 'Save VibeShaper Design'
+    dlg.filter = 'VibeShaper Design (*.vshaper);;JSON file (*.json);;All files (*.*)'
+    dlg.initialFilename = f'{slug}{suffix}.vshaper'
+    if dlg.showSave() == adsk.core.DialogResults.DialogOK and getattr(dlg, 'filename', ''):
+        out = pathlib.Path(dlg.filename)
+        out.write_text(formatted, encoding='utf-8')
+        _toast(f'Saved {out.name}')
+
+
+def _insert_dsl_file(path):
+    """Read, validate, and build a .vshaper / .json DSL file into a new chat in the active design."""
+    if _busy():
+        return _toast('Wait for the current build, or stop it first')
+    p = pathlib.Path(path)
+    text = p.read_text(encoding='utf-8-sig')
+    d = _parse_dsl(text)
+    if not d.get('name') and p.stem:
+        d['name'] = p.stem
+    _design()
+    _show_palette()
+    store = _store()
+    c = store.new_chat()
     c.add_user_turn(json.dumps(d))
     t = c.add_assistant_turn('json')
     _start_json_turn(c, t, d)
@@ -1232,6 +1522,21 @@ def _act_set_model_option(data):
     _save_settings(s)
 
 
+def _act_save_service(data):
+    """Settings page: a service plugin's own values, applied live."""
+    sid = str(data.get('service') or '').strip().lower()
+    svc = services.get_service(sid) if sid else None
+    if not svc:
+        return
+    s = _load_settings()
+    entry = s.setdefault('services', {}).setdefault(svc.id, _service_entry(svc))
+    incoming = data.get('values') if isinstance(data.get('values'), dict) else {}
+    entry['values'] = services.clean_values(svc.get_settings_schema(), {**entry['values'], **incoming})
+    _save_settings(s)
+    svc.apply(entry['values'], _service_host())
+    _emit({'type': 'service_status', 'service': svc.id, 'status': svc.status(entry['values'])})
+
+
 def _act_save_general(data):
     s = _load_settings()
     s['general'] = _clean_general(dict(data.get('values') or {}), s.get('general') or GENERAL_DEFAULTS)
@@ -1298,14 +1603,14 @@ def _act_set_target(data):
 
 ACTIONS = {
     'set_target': _act_set_target,
-    'ready': _act_ready, 'send': _act_send, 'retry': _act_retry, 'stop': _act_stop,
-    'confirm_replace': _act_confirm_replace, 'apply_json': _act_apply_json,
+    'ready': _act_ready, 'send': _act_send, 'retry': _act_retry, 'review': _act_review, 'stop': _act_stop,
+    'confirm_replace': _act_confirm_replace, 'apply_json': _act_apply_json, 'save_json': _act_save_json,
     'restore_version': _act_restore_version, 'set_param': _act_set_param,
     'validate_json': _act_validate_json, 'new_chat': _act_new_chat, 'switch_chat': _act_switch_chat,
     'delete_chat': _act_delete_chat,
     'get_models': _act_get_models, 'select_model': _act_select_model,
     'save_provider': _act_save_provider, 'add_provider': _act_add_provider, 'remove_provider': _act_remove_provider,
-    'set_model_option': _act_set_model_option,
+    'set_model_option': _act_set_model_option, 'save_service': _act_save_service,
     'save_general': _act_save_general, 'copy': _act_copy,
     'open_bom': _act_open_bom, 'bom_ready': _act_bom_ready, 'export_bom': _act_export_bom,
 }
@@ -1397,12 +1702,33 @@ class _OpenPanelExecute(adsk.core.CommandEventHandler):
             _app().userInterface.messageBox('VibeShaper could not open its panel:\n' + traceback.format_exc())
 
 
+class _InsertCreated(adsk.core.CommandCreatedEventHandler):
+    def notify(self, args):
+        _keep(_InsertExecute(), args.command.execute)
+
+
+class _InsertExecute(adsk.core.CommandEventHandler):
+    def notify(self, args):
+        ui = _app().userInterface
+        try:
+            if _busy():
+                return _toast('Wait for the current build, or stop it first')
+            dlg = ui.createFileDialog()
+            dlg.title = 'Insert VibeShaper Design'
+            dlg.filter = DSL_FILE_FILTER
+            if dlg.showOpen() == adsk.core.DialogResults.DialogOK and getattr(dlg, 'filename', ''):
+                _insert_dsl_file(dlg.filename)
+        except Exception as e:
+            ui.messageBox(f'Could not insert VibeShaper design:\n{e}')
+
+
 def run(context):
     app = _app()
     ui = app.userInterface
     try:
         defs = ui.commandDefinitions
         panel = ui.allToolbarPanels.itemById(PANEL_ID)
+        insert_panel = ui.allToolbarPanels.itemById(INSERT_PANEL_ID)
 
         # Remove buttons left by older names of this add-in
         for legacy_id in ('PromptCAD_Generate', 'PromptCAD_Build', 'PromptCAD_Settings',
@@ -1415,8 +1741,14 @@ def run(context):
                 old_def.deleteMe()
 
         cmd_def = defs.itemById(CMD_ID) or defs.addButtonDefinition(
-            CMD_ID, 'VibeShaper', 'Chat with an AI to build and refine a parametric design')
+            CMD_ID, 'VibeShaper', 'Chat with an AI to build and refine a parametric design',
+            str(HERE / 'resources' / 'panel'))
         _keep(_OpenPanelCreated(), cmd_def.commandCreated)
+        insert_def = defs.itemById(INSERT_ID) or defs.addButtonDefinition(
+            INSERT_ID, 'Insert VibeShaper Design…',
+            'Insert a parametric VibeShaper DSL design (.vshaper, .json) into the active document',
+            str(HERE / 'resources' / 'insert'))
+        _keep(_InsertCreated(), insert_def.commandCreated)
         build_def = defs.itemById(BUILD_ID) or defs.addButtonDefinition(BUILD_ID, 'VibeShaper Build', '')
         _keep(_BuildCreated(), build_def.commandCreated)
 
@@ -1431,7 +1763,10 @@ def run(context):
 
         ctrl = panel.controls.itemById(CMD_ID) or panel.controls.addCommand(cmd_def)
         ctrl.isPromoted = True
-        app.log('VibeShaper: loaded (Solid > Create)')
+        if insert_panel:
+            insert_panel.controls.itemById(INSERT_ID) or insert_panel.controls.addCommand(insert_def)
+        _start_services()
+        app.log('VibeShaper: loaded (Solid > Create, Insert)')
     except Exception:
         ui.messageBox(traceback.format_exc())
 
@@ -1440,6 +1775,7 @@ def stop(context):
     app = _app()
     ui = app.userInterface
     try:
+        _stop_services()
         _stop_worker()
         _job.clear()
         for eid in (EVENT_ID, PROGRESS_EVENT_ID, MODELS_EVENT_ID, SAVE_EVENT_ID, TOOL_EVENT_ID):
@@ -1453,11 +1789,15 @@ def stop(context):
         _bom_target['chat_id'] = None
         _bom_target['version_n'] = None
         panel = ui.allToolbarPanels.itemById(PANEL_ID)
-        ctrl = panel.controls.itemById(CMD_ID)
+        ctrl = panel.controls.itemById(CMD_ID) if panel else None
         if ctrl:
             ctrl.deleteMe()
+        insert_panel = ui.allToolbarPanels.itemById(INSERT_PANEL_ID)
+        insert_ctrl = insert_panel.controls.itemById(INSERT_ID) if insert_panel else None
+        if insert_ctrl:
+            insert_ctrl.deleteMe()
         defs = ui.commandDefinitions
-        for cid in (CMD_ID, BUILD_ID):
+        for cid in (CMD_ID, INSERT_ID, BUILD_ID):
             d = defs.itemById(cid)
             if d:
                 d.deleteMe()

@@ -13,13 +13,20 @@ _UA = {'User-Agent': 'VibeShaper/0.2'}
 def _to_ollama(messages):
     """VibeShaper's provider-neutral messages -> Ollama /api/chat messages."""
     out = []
-    for m in messages:
+    pending_imgs = []
+    for idx, m in enumerate(messages):
         imgs = [i['data'] for i in (m.get('images') or ()) if isinstance(i, dict) and i.get('data')]
         if m.get('role') == 'tool':
             entry = {'role': 'tool', 'content': m.get('content', ''), 'tool_name': m.get('name', '')}
             if imgs:
                 entry['images'] = imgs
+                pending_imgs.extend(imgs)
             out.append(entry)
+            next_role = messages[idx + 1].get('role') if idx + 1 < len(messages) else None
+            if pending_imgs and next_role != 'tool':
+                # Ollama vision chat templates (Qwen-VL, Gemma3, etc.) only render images on role='user' messages.
+                out.append({'role': 'user', 'content': 'Viewport images from tool call:', 'images': list(pending_imgs)})
+                pending_imgs.clear()
         elif m.get('tool_calls'):
             out.append({'role': 'assistant', 'content': m.get('content', ''),
                         'tool_calls': [{'function': {'name': c['name'], 'arguments': c.get('arguments') or {}}}
@@ -106,7 +113,9 @@ class OllamaProvider(BaseProvider):
             body['tools'] = [{'type': 'function', 'function': {'name': t.name, 'description': t.description,
                                                                'parameters': t.parameters}} for t in opts.tools]
         elif opts.response_schema:
-            body['format'] = opts.response_schema  # a reply format would block tool calls, so only without tools
+            # Plain 'json' format enforces valid JSON without llama.cpp's GBNF schema grammar forcing
+            # strict property key order across all merged feature/shape properties.
+            body['format'] = 'json'
         req = urllib.request.Request(f'{self._url(values)}/api/chat', json.dumps(body).encode('utf-8'),
                                      dict(_UA, **{'Content-Type': 'application/json'}))
 

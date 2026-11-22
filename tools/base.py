@@ -52,3 +52,7 @@ class BaseToolkit:
     def summary(self, ctx: ToolContext) -> str:
         """A text picture for models that can't call tools ('' when there is nothing to say)."""
         return ''
+
+    def review(self, ctx: ToolContext):
+        """A snapshot for a visual/geometric review turn ({'name', 'label', 'images'}), or None."""
+        return None

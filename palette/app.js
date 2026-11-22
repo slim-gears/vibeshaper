@@ -67,6 +67,7 @@
     chats: [],          // [{id, title, versions}]
     chat: null,         // active chat view (see chat.py Chat.to_view)
     providers: [],      // [{id, name, short_name, schema:[field], values:{}, model, model_options:{}, models:[{id,label,images,thinking,tools}], configured}]
+    services: [],       // [{id, name, schema:[field], values:{}, status:{running,text,info,error}}]
     activeProvider: null,
     busy: false,
     paramsOpen: false,
@@ -124,6 +125,7 @@
         S.chats = ev.chats || [];
         S.chat = ev.chat || null;
         S.providers = ev.providers || S.providers;
+        S.services = ev.services || S.services;
         S.activeProvider = ev.active_provider || S.activeProvider;
         if (ev.general) { S.general = Object.assign({}, S.general, ev.general); applyTheme(); }
         S.components = ev.components !== false;
@@ -147,12 +149,14 @@
         Object.assign(m, { loading: false, error: ev.error || '', checked: true });
         if (p) p.models = ev.models || [];
         renderHeader();
+        if (!S.busy) renderThread();
         if (openPop && openPop.pop === $('modelMenu')) renderModelMenu();
         renderSettingsView();
         break;
       }
       case 'providers':
         S.providers = ev.providers || S.providers;
+        S.services = ev.services || S.services;
         S.activeProvider = ev.active_provider || S.activeProvider;
         renderHeader();
         if (openPop && openPop.pop === $('modelMenu')) renderModelMenu();
@@ -167,6 +171,13 @@
         renderHeader();
         patchProviderStatus(p);
         if (openPop && openPop.pop === $('modelMenu')) renderModelMenu();
+        break;
+      }
+      case 'service_status': {
+        const sv = service(ev.service);
+        if (!sv) break;
+        sv.status = ev.status || sv.status;
+        renderSettingsView();
         break;
       }
       case 'param':
@@ -229,6 +240,7 @@
 
   // ---------------------------------------------------------------- derived
   const provider = (id) => S.providers.find((p) => p.id === id);
+  const service = (id) => S.services.find((s) => s.id === id);
   const activeProv = () => provider(S.activeProvider) || S.providers[0];
   const versionOf = (n) => (S.chat ? S.chat.versions.find((v) => v.n === n) : null);
   const currentVersion = () => (S.chat && S.chat.current != null ? versionOf(S.chat.current) : null);
@@ -256,6 +268,12 @@
   const shortProv = (p) => p.short_name || p.name || p.id;
   const modelInfo = (p, id) => (p.models || []).find((m) => m.id === id) || null;
   const modelLabel = (p, id) => { const m = modelInfo(p, id); return (m && m.label) || id; };
+  const canReview = () => {
+    const p = activeProv();
+    if (!p || !p.configured || !p.model) return false;
+    const info = modelInfo(p, p.model);
+    return !!(info && info.images);
+  };
 
   // Follow new content only while the user is at the bottom; tracked from their own scrolling
   // so re-renders (which change scrollHeight) can't flip it.
@@ -410,19 +428,28 @@
     const isCurrent = S.chat.current === t.version;
     const fc = v ? v.feature_count : 0;
     let how = 'Built';
-    if (t.kind === 'json') how = 'Built from your JSON';
-    if (t.kind === 'restore') how = `Restored v${t.restored_from}`;
+    if (t.unchanged) how = 'Reviewed · no changes needed';
+    else if (t.review) how = 'Reviewed & updated';
+    else if (t.kind === 'json') how = 'Built from your JSON';
+    else if (t.kind === 'restore') how = `Restored v${t.restored_from}`;
     const meta = [];
     const pl = v && v.placement;
-    if (pl && pl.mode === 'component' && pl.label) meta.push(`in ${pl.label}`);
-    if (fc) meta.push(plural(fc, 'feature'));
+    if (!t.unchanged && pl && pl.mode === 'component' && pl.label) meta.push(`in ${pl.label}`);
+    if (!t.unchanged && fc) meta.push(plural(fc, 'feature'));
     if (t.replaced) meta.push(`replaced v${t.replaced}`);
 
+    const okReview = canReview();
     return h('div', { class: 'result' + (isCurrent ? ' is-current' : '') },
       h('span', { class: 'badge' + (isCurrent ? ' ok' : ''), title: isCurrent ? 'This version is in your timeline' : 'Earlier version' },
         isCurrent ? icon('check', 'i-sm') : null, `v${t.version}`),
       h('span', { class: 'result-text' }, h('b', { text: how }), meta.length ? ' · ' + meta.join(' · ') : ''),
       h('span', { class: 'result-actions' },
+        v && isCurrent ? h('button', {
+          class: 'mini-btn review-btn',
+          title: okReview ? 'Capture views of this design and ask the model to review and refine it' : 'Select a vision-capable model (marked with the image icon) to review views',
+          disabled: S.busy || !okReview,
+          onclick: () => send('review', { n: t.version }),
+        }, icon('image'), 'Review') : null,
         v ? h('button', { class: 'mini-btn', title: isCurrent ? 'View or edit this design' : 'View this design', onclick: () => openSheet(t.version) }, icon(isCurrent ? 'code' : 'eye'), 'JSON') : null,
         v ? h('button', { class: 'mini-btn', title: `Open Bill of Materials for v${t.version}`, onclick: () => send('open_bom', { n: t.version }) }, icon('table'), 'BOM') : null,
         v && !isCurrent ? h('button', { class: 'mini-btn', title: `Rebuild v${t.version} as the current version`, disabled: S.busy, onclick: () => send('restore_version', { n: t.version }) }, icon('restore'), 'Restore') : null));
@@ -646,6 +673,7 @@
     send('select_model', { provider: p.id, model });
     closePopover();
     renderHeader();
+    if (!S.busy) renderThread();
   }
 
   function renderModelMenu() {
@@ -858,6 +886,11 @@
     if (g.some((x) => x.configured)) return { cls: 'ok', text: 'Ready' };
     return { cls: 'warn', text: 'Not set up' };
   };
+  const serviceStatusOf = (sv) => {
+    const st = sv.status || {};
+    if (st.error) return { cls: 'warn', text: 'Error' };
+    return st.running ? { cls: 'ok', text: st.text || 'Running' } : { cls: 'warn', text: st.text || 'Off' };
+  };
 
   function renderSettingsView() {
     if (!S.settings.open) return;
@@ -865,6 +898,7 @@
     const wide = isWide();
     const page = S.settings.page || (wide ? 'general' : null);
     const p = page && page !== 'general' ? provider(page) : null;
+    const sv = page && page !== 'general' && !p ? service(page) : null;
     view.classList.toggle('wide', wide);
     const focusedId = document.activeElement && view.contains(document.activeElement) ? document.activeElement.id : null;
 
@@ -885,9 +919,11 @@
     const nav = h('nav', { class: 'set-nav', 'aria-label': 'Settings sections' },
       navItem('general', 'General', 'sliders', null),
       h('div', { class: 'nav-label', text: 'Model providers' }),
-      S.providers.filter((x) => !x.parent_id).map((x) => navItem(x.id, x.default_name || x.name, null, statusOf(x))));
+      S.providers.filter((x) => !x.parent_id).map((x) => navItem(x.id, x.default_name || x.name, null, statusOf(x))),
+      S.services.length ? h('div', { class: 'nav-label', text: 'Services' }) : null,
+      S.services.map((x) => navItem(x.id, x.name, null, serviceStatusOf(x))));
 
-    const content = page === 'general' ? renderGeneralPage() : p ? renderProviderPage(p) : null;
+    const content = page === 'general' ? renderGeneralPage() : p ? renderProviderPage(p) : sv ? renderServicePage(sv) : null;
     const body = $('settingsBody');
     if (wide) body.replaceChildren(nav, h('div', { class: 'set-content' }, content));
     else body.replaceChildren(page ? h('div', { class: 'set-content' }, content) : nav);
@@ -947,6 +983,45 @@
   }
 
   const saveProvider = debounce((p) => send('save_provider', { provider: p.id, values: p.values }), 350);
+  const saveService = debounce((sv) => send('save_service', { service: sv.id, values: sv.values }), 350);
+
+  function renderServicePage(sv) {
+    const st = serviceStatusOf(sv);
+    const info = (sv.status && sv.status.info) || '';
+    const err = (sv.status && sv.status.error) || '';
+    const fields = (sv.schema || []).map((f) => {
+      const id = `set_svc_${sv.id}_${f.key}`;
+      const wrap = (control) => h('div', { class: 'field' }, h('label', { for: id, text: f.label }), control,
+        f.tooltip ? h('span', { class: 'help', text: f.tooltip }) : null);
+      if (f.type === 'boolean') {
+        const cb = h('input', { type: 'checkbox', id, checked: !!sv.values[f.key] });
+        cb.addEventListener('change', () => { sv.values[f.key] = cb.checked; saveService(sv); });
+        return h('label', { class: 'toggle', for: id },
+          h('span', { class: 'toggle-text' }, h('span', { class: 'field-label', text: f.label }), f.tooltip ? h('small', { text: f.tooltip }) : null),
+          cb, h('span', { class: 'track', 'aria-hidden': 'true' }));
+      }
+      if (f.type === 'number') {
+        const num = h('input', { id, class: 'input', type: 'number', value: sv.values[f.key] ?? '', step: 'any',
+          ...(f.minimum != null ? { min: f.minimum } : {}), ...(f.maximum != null ? { max: f.maximum } : {}) });
+        num.addEventListener('input', () => { if (num.value !== '') { sv.values[f.key] = Number(num.value); saveService(sv); } });
+        return wrap(num);
+      }
+      const input = h('input', { id, class: 'input', type: 'text', value: sv.values[f.key] ?? '', autocomplete: 'off', spellcheck: 'false' });
+      input.addEventListener('input', () => { sv.values[f.key] = input.value; saveService(sv); });
+      return wrap(input);
+    });
+
+    return [
+      h('div', { class: 'page-head' }, h('h2', { class: 'page-title', text: sv.name }), h('span', { class: 'pill ' + st.cls, text: st.text })),
+      h('section', { class: 'set-group' },
+        h('h3', { text: 'Configuration' }),
+        ...fields,
+        info ? h('div', { class: 'test-row' },
+          h('code', { class: 'help', text: info }),
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => copyText(info) }, icon('copy', 'i-sm'), 'Copy')) : null,
+        err ? h('span', { class: 'test-result err', role: 'status' }, icon('alert', 'i-sm'), h('span', { text: err })) : null),
+    ];
+  }
 
   function renderInstanceSection(inst, multiCount) {
     const m = modelState(inst.id);
@@ -1181,6 +1256,7 @@
       try { ed.value = pretty(JSON.parse(ed.value)); updateGutter(); checkJson(); } catch (e) { setJsonStatus('Fix the JSON before formatting', 'err'); }
     });
     $('jsonCopy').addEventListener('click', () => copyText(ed.value));
+    $('jsonSave').addEventListener('click', () => send('save_json', { text: ed.value, n: S.sheet && S.sheet.version }));
     $('jsonApply').addEventListener('click', applySheet);
     $('sheetClose').addEventListener('click', closeSheet);
     $('sheetBackdrop').addEventListener('click', closeSheet);

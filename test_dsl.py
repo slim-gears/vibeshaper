@@ -204,7 +204,8 @@ assert [(p.order, p.name) for p in all_provs] == sorted((p.order, p.name) for p 
 # The core knows no provider: no provider id or provider-specific setting key appears in core files
 _HERE = pathlib.Path(__file__).parent
 _core_py = ('VibeShaper.py', 'llm.py', 'chat.py', 'dsl.py', 'providers/__init__.py', 'providers/base.py',
-            'tools/__init__.py', 'tools/base.py', 'features/__init__.py', 'features/base.py',
+            'tools/__init__.py', 'tools/base.py', 'services/__init__.py', 'services/base.py',
+            'features/__init__.py', 'features/base.py',
             'features/entities/__init__.py', 'features/entities/base.py',
             'palette/app.js', 'palette/index.html', 'palette/bom.html')
 _core_src = {f: (_HERE / f).read_text(encoding='utf-8') for f in _core_py}
@@ -341,7 +342,7 @@ with unittest.mock.patch('urllib.request.urlopen', side_effect=_ollama_chat):
                           GenerateOptions(think=True, response_schema={'type': 'object'}),
                           on_chunk=lambda k, c: thoughts.append(c) if k == 'thought' else None, log=lambda *_: None)
 assert res == '{"parameters": {}, "timeline": []}' and thoughts == ['Thinking 1...']
-assert _sent[-1]['think'] is True and _sent[-1]['format'] == {'type': 'object'}
+assert _sent[-1]['think'] is True and _sent[-1]['format'] == 'json'
 with unittest.mock.patch('urllib.request.urlopen', side_effect=_ollama_chat):
     ollama.generate('m', [], {'url': 'http://mock'}, None, log=lambda *_: None)
 assert _sent[-1]['think'] is False and 'format' not in _sent[-1]
@@ -496,7 +497,7 @@ with unittest.mock.patch('urllib.request.urlopen', side_effect=lambda req, timeo
 assert isinstance(r_ant, providers.Reply) and thoughts == ['deep thought']
 assert r_ant.tool_calls[0].name == 'get_body' and r_ant.tool_calls[0].arguments == {'id': 'b1'}
 assert r_ant.tool_calls[0].extra == {'thinking': 'deep thought', 'signature': 'sig123'}
-assert _asent[-1]['thinking'] == {'type': 'enabled', 'budget_tokens': 4096}
+assert _asent[-1]['thinking'] == {'type': 'enabled', 'budget_tokens': 8192}
 assert _asent[-1]['messages'][1]['content'][0] == {'type': 'thinking', 'thinking': 'prev', 'signature': 'sig0'}
 assert _asent[-1]['messages'][2]['content'][0]['content'][1]['source']['data'] == 'QUJD'
 os.environ.update(_ant_env)
@@ -903,6 +904,154 @@ assert toolbox.label(VKIT, 'capture_viewport', {'views': ['front', 'top']}, _vre
 assert 'Unknown view' in toolbox.run(VKIT, 'capture_viewport', {'views': ['diagonal']}, _vctx)['error']
 assert 'between 1 and 4' in toolbox.run(VKIT, 'capture_viewport', {'views': ['iso', 'front', 'top', 'right', 'left']}, _vctx)['error']
 assert 'No active 3D viewport' in toolbox.run(VKIT, 'capture_viewport', {}, tctx)['error']
+_rev_snap = toolbox.review(VKIT, _vctx)
+assert _rev_snap['label'] == 'Captured viewport (iso, front, right, top)' and len(_rev_snap['images']) == 4
+assert toolbox.review(KIT, _vctx) is None
+
+# ----- Service plugins: auto-discovered background services (e.g. MCP Server); core knows none of them -----
+import socket
+import dsl
+import services as svc_reg
+from services import mcp as mcp_mod
+
+_all_svcs = svc_reg.get_all_services()
+assert _all_svcs and all(s.id and s.name for s in _all_svcs)
+assert [(s.order, s.name) for s in _all_svcs] == sorted((s.order, s.name) for s in _all_svcs)
+for core_file, src in _core_src.items():
+    for s in _all_svcs:
+        for word in {s.id, s.name}:
+            assert not _re.search(rf'\b{_re.escape(word)}\b', src, _re.I), f'{core_file} mentions service {word!r}'
+
+_mcp_svc = svc_reg.get_service('mcp')
+assert _mcp_svc is not None and _mcp_svc.name == 'MCP Server'
+
+_mcp_built = []
+_mcp_params = {'width': '40 mm'}
+_mcp_cur_dsl = {'name': 'test_clip', 'parameters': {'width': '40 mm'}, 'timeline': [
+    {'op': 'sketch', 'id': 's1', 'plane': 'xy',
+     'entities': [{'type': 'center_rectangle', 'center': [0, 0], 'width': 'width', 'height': 20}]},
+    {'op': 'extrude', 'sketch': 's1', 'distance': 10, 'mode': 'new_body'},
+]}
+
+
+def _fake_mcp_run_tool(name, args):
+    kit = toolbox.owner(name, toolbox.get_all_toolkits())
+    if kit is None:
+        return {'error': f'Unknown tool: {name}'}
+    return toolbox.run(kit, name, args or {}, _vctx)
+
+
+def _fake_mcp_validate(raw):
+    try:
+        d = json.loads(raw) if isinstance(raw, str) else raw
+        dsl.validate(d)
+        return {'valid': True, 'name': d.get('name', ''), 'parameters': len(d.get('parameters') or {})}
+    except Exception as e:
+        return {'valid': False, 'error': str(e)}
+
+
+def _fake_mcp_build(raw, new_chat=False, mode=None):
+    d = json.loads(raw) if isinstance(raw, str) else raw
+    dsl.validate(d)
+    _mcp_built.append((d, new_chat, mode))
+    return {'ok': True, 'version': len(_mcp_built), 'title': d.get('name', 'part')}
+
+
+_fake_host = svc_reg.ServiceHost(
+    tools=lambda: toolbox.specs(toolbox.get_all_toolkits()),
+    run_tool=_fake_mcp_run_tool,
+    dsl_spec=lambda: llm.SYSTEM,
+    validate_dsl=_fake_mcp_validate,
+    build_dsl=_fake_mcp_build,
+    get_current_dsl=lambda: {'chat_id': 'c1', 'title': 'Clip', 'version': 1, 'dsl': _mcp_cur_dsl},
+    set_parameter=lambda n, e: (_mcp_params.update({n: e}) or {'ok': True, 'name': n, 'expression': e})
+    if n in _mcp_params else {'ok': False, 'error': f'Unknown parameter: {n}'},
+    get_bom=lambda: {'title': 'Clip', 'rows': [{'part': 'Clip', 'qty': 1}], 'csv': 'Part,Qty\nClip,1'},
+    log=lambda *_: None,
+)
+
+# Direct JSON-RPC handler checks
+assert mcp_mod.handle_rpc({'jsonrpc': '2.0', 'method': 'notifications/initialized'}, _fake_host) is None
+_init_r = mcp_mod.handle_rpc({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-03-26'}}, _fake_host)
+assert _init_r['result']['protocolVersion'] == '2025-03-26' and _init_r['result']['serverInfo']['name'] == 'vibeshaper-fusion360'
+_tlist_r = mcp_mod.handle_rpc({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'}, _fake_host)
+_mcp_tool_names = [t['name'] for t in _tlist_r['result']['tools']]
+for _expected_t in ('get_dsl_spec', 'validate_dsl', 'build_dsl', 'get_current_dsl', 'set_parameter', 'get_bom',
+                    'get_overview', 'get_body', 'capture_viewport', 'web_search'):
+    assert _expected_t in _mcp_tool_names, f'missing MCP tool {_expected_t}'
+assert all(isinstance(t['inputSchema'].get('type'), str) for t in _tlist_r['result']['tools'])
+
+# Live HTTP server check on an ephemeral localhost port
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _s:
+    _s.bind(('127.0.0.1', 0))
+    _free_port = _s.getsockname()[1]
+
+_test_mcp = mcp_mod.MCPService()
+assert _test_mcp.status({'enabled': False, 'port': _free_port})['running'] is False
+_test_mcp.apply({'enabled': True, 'port': _free_port}, _fake_host)
+try:
+    _st_mcp = _test_mcp.status({'enabled': True, 'port': _free_port})
+    assert _st_mcp['running'] is True and _st_mcp['info'] == f'http://127.0.0.1:{_free_port}/mcp'
+
+    def _mcp_post(payload):
+        req = urllib.request.Request(
+            f'http://127.0.0.1:{_free_port}/mcp',
+            data=json.dumps(payload).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            raw = resp.read().decode('utf-8')
+            return resp.status, (json.loads(raw) if raw else None)
+
+    with urllib.request.urlopen(f'http://127.0.0.1:{_free_port}/health', timeout=5) as _hresp:
+        assert json.loads(_hresp.read().decode('utf-8'))['status'] == 'ok'
+
+    # Notification returns 202 with empty body
+    _code_n, _body_n = _mcp_post({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
+    assert _code_n == 202 and _body_n is None
+
+    # Design overview via MCP HTTP
+    _, _ov_rpc = _mcp_post({'jsonrpc': '2.0', 'id': 10, 'method': 'tools/call',
+                            'params': {'name': 'get_overview', 'arguments': {}}})
+    assert _ov_rpc['result']['isError'] is False
+    assert json.loads(_ov_rpc['result']['content'][0]['text'])['document'] == 'Fixture v3'
+
+    # Viewport screenshot returns MCP image content block
+    _, _vp_rpc = _mcp_post({'jsonrpc': '2.0', 'id': 11, 'method': 'tools/call',
+                            'params': {'name': 'capture_viewport', 'arguments': {'views': ['iso']}}})
+    assert _vp_rpc['result']['isError'] is False
+    assert _vp_rpc['result']['content'][1]['type'] == 'image' and _vp_rpc['result']['content'][1]['mimeType'] == 'image/png'
+
+    # Validate & Build DSL via MCP HTTP
+    _, _val_bad = _mcp_post({'jsonrpc': '2.0', 'id': 12, 'method': 'tools/call',
+                             'params': {'name': 'validate_dsl', 'arguments': {'dsl': {'parameters': {}, 'timeline': []}}}})
+    assert _val_bad['result']['isError'] is True
+    _, _bld_ok = _mcp_post({'jsonrpc': '2.0', 'id': 13, 'method': 'tools/call',
+                            'params': {'name': 'build_dsl', 'arguments': {'dsl': _mcp_cur_dsl, 'new_chat': True, 'mode': 'component'}}})
+    assert _bld_ok['result']['isError'] is False and len(_mcp_built) == 1 and _mcp_built[0][1] is True
+
+    # Parameter update, current DSL, BOM, and resources/read
+    _, _prm_ok = _mcp_post({'jsonrpc': '2.0', 'id': 14, 'method': 'tools/call',
+                            'params': {'name': 'set_parameter', 'arguments': {'name': 'width', 'expression': '55 mm'}}})
+    assert _prm_ok['result']['isError'] is False and _mcp_params['width'] == '55 mm'
+    _, _res_read = _mcp_post({'jsonrpc': '2.0', 'id': 15, 'method': 'resources/read',
+                              'params': {'uri': 'vibeshaper://design/current'}})
+    assert json.loads(_res_read['result']['contents'][0]['text'])['title'] == 'Clip'
+finally:
+    _test_mcp.stop()
+assert _test_mcp.status({'enabled': True, 'port': _free_port})['running'] is False
+
+# Offline host fallback for the stdio bridge when Fusion 360 is not running yet
+_off_host = mcp_mod._make_offline_host('http://127.0.0.1:9/mcp')
+_off_tools = mcp_mod.handle_rpc({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}, _off_host)['result']['tools']
+assert len(_off_tools) == len(_mcp_tool_names)
+_off_val = mcp_mod.handle_rpc({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
+                               'params': {'name': 'validate_dsl', 'arguments': {'dsl': _mcp_cur_dsl}}}, _off_host)
+assert _off_val['result']['isError'] is False and json.loads(_off_val['result']['content'][0]['text'])['valid'] is True
+_off_bld = mcp_mod.handle_rpc({'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call',
+                               'params': {'name': 'build_dsl', 'arguments': {'dsl': _mcp_cur_dsl}}}, _off_host)
+assert _off_bld['result']['isError'] is True and 'Fusion 360' in _off_bld['result']['content'][0]['text']
 
 # ----- The tool loop in llm.generate -----
 _tool_runs = []
@@ -4176,6 +4325,20 @@ try:
         _csv_txt = _csv_out.read_text(encoding='utf-8-sig')
         assert 'M4 screw,8,pcs' in _csv_txt
         assert {'type': 'toast', 'text': 'Saved out-bom.csv'} in H.panel[-2:]
+
+        # Save DSL as .vshaper and re-insert via _insert_dsl_file (Insert > Insert VibeShaper Design…)
+        _vshaper_out = pathlib.Path(_td) / 'tray_part.vshaper'
+        _ins_dsl = {'name': 'inserted_part', 'parameters': {'ins_w': '20 mm'}, 'timeline': _bom_dsl['timeline']}
+        H.save_dialog.result = 1
+        H.save_dialog.filename = str(_vshaper_out)
+        H.act('save_json', text=json.dumps(_ins_dsl), n=1)
+        assert _vshaper_out.exists()
+        assert json.loads(_vshaper_out.read_text(encoding='utf-8'))['name'] == 'inserted_part'
+        _prev_chat_id = e2e._store().active().id
+        e2e._insert_dsl_file(_vshaper_out)
+        H.pump(H.idle)
+        assert H.last_ai()['status'] == 'done' and H.last_ai()['version'] == 1
+        H.act('switch_chat', id=_prev_chat_id)
 finally:
     if _saved_dr is None:
         delattr(e2e.adsk.core, 'DialogResults')
@@ -4236,20 +4399,19 @@ setTimeout(() => {
           rows: [{ category: 'Motion', item: 'NEMA17', qty: '1', unit: 'pcs', note: '', link: '', made: false }],
           csv: 'Category,Item\\nMotion,NEMA17\\n',
         }));
+        setImmediate(() => {
+          const sub = document.getElementById('bom-sub').textContent;
+          const ok = sent.length === 1 && sent[0][0] === 'bom_ready'
+            && sub.startsWith('Gantry · v2')
+            && document.documentElement.attrs['data-theme'] === 'dark';
+          process.exit(ok ? 0 : 1);
+        });
       }
       return '';
     },
   };
-}, 120);
-''' + _bom_js + '''
-setTimeout(() => {
-  const sub = document.getElementById('bom-sub').textContent;
-  const ok = sent.length === 1 && sent[0][0] === 'bom_ready'
-    && sub.startsWith('Gantry · v2')
-    && document.documentElement.attrs['data-theme'] === 'dark';
-  process.exit(ok ? 0 : 1);
-}, 350);
-'''
+}, 60);
+''' + _bom_js
     _res = _subprocess.run([_node_bin, '-'], input=_js_probe, encoding='utf-8', capture_output=True, text=True, timeout=10)
     assert _res.returncode == 0, (_res.stdout, _res.stderr)
 
@@ -4382,6 +4544,9 @@ setTimeout(() => {
             { id: 'p2', name: 'Cloud', default_name: 'Cloud', short_name: 'Cld', multiple: true, schema: [], values: {}, model: 'm2', model_options: {}, models: [{ id: 'm2', label: 'Model Two' }], configured: true },
             { id: 'p2:2', parent_id: 'p2', name: 'Custom Cloud', default_name: 'Cloud 2', short_name: 'Custom', multiple: false, schema: [], values: {}, model: 'm3', model_options: {}, models: [{ id: 'm3', label: 'Model Three' }], configured: true },
           ],
+          services: [
+            { id: 's1', name: 'Local Bridge', short_name: 'Bridge', schema: [{ key: 'enabled', label: 'Enable bridge', type: 'boolean' }], values: { enabled: true }, status: { running: true, text: 'Running', info: 'http://127.0.0.1:18765/mcp', error: '' } },
+          ],
           chats: [{ id: 'c1', title: 'Pi Tray', versions: 0 }],
           chat: {
             id: 'c1', title: 'Pi Tray', current: null, versions: [], target: { mode: 'component', occ: null },
@@ -4403,42 +4568,48 @@ setTimeout(() => {
           type: 'stream', chat_id: 'c1', turn_id: 't1', status: 'building',
           progress: { done: 2, total: 4, label: 'extrude base' },
         }));
+        setImmediate(() => {
+          const turn = getEl('threadInner').querySelector('[data-turn="t1"]');
+          const toolsBox = turn && turn.querySelector('.tools');
+          const progBox = turn && turn.querySelector('.build-progress');
+          getEl('send').trigger('click');
+          getEl('modelChip').trigger('click');
+          const menuBefore = getEl('modelMenu').textContent;
+          const g2 = getEl('modelMenu').querySelectorAll('.picker-toggle')[1];
+          if (g2) g2.trigger('click');
+          const menuAfter = getEl('modelMenu').textContent;
+          getEl('openSettings').trigger('click');
+          const navItems = getEl('settingsBody').querySelectorAll('.nav-item');
+          const p2Nav = navItems[2];
+          if (p2Nav) p2Nav.trigger('click');
+          const p2PageText = getEl('settingsBody').textContent;
+          const addBtn = getEl('settingsBody').querySelector('.add-provider-btn');
+          if (addBtn) addBtn.trigger('click');
+          const svcNav = getEl('settingsBody').querySelectorAll('.nav-item')[3];
+          if (svcNav) svcNav.trigger('click');
+          const svcPageText = getEl('settingsBody').textContent;
+          const ok = sent.length >= 3
+            && sent[0][0] === 'ready'
+            && sent[1][0] === 'stop'
+            && sent.some((s) => s[0] === 'add_provider' && s[1].provider === 'p2')
+            && document.documentElement.dataset.theme === 'dark'
+            && toolsBox && toolsBox.textContent.includes('Read wikipedia.org · Raspberry Pi · 2 steps')
+            && toolsBox.textContent.includes('Searched the web for “Pi 5” · 3')
+            && progBox && progBox.textContent.includes('extrude base') && progBox.textContent.includes('2 / 4')
+            && menuBefore.includes('Model One') && !menuBefore.includes('Model Two') && !menuBefore.includes('Model Three')
+            && menuAfter.includes('Model One') && menuAfter.includes('Model Two') && !menuAfter.includes('Model Three')
+            && p2PageText.includes('Custom Cloud')
+            && svcPageText.includes('Local Bridge')
+            && svcPageText.includes('http://127.0.0.1:18765/mcp');
+          if (!ok) console.error('FAIL', { sent, tools: toolsBox && toolsBox.textContent, prog: progBox && progBox.textContent, menuBefore, menuAfter, svcPageText });
+          process.exit(ok ? 0 : 1);
+        });
       }
       return '';
     },
   };
-}, 120);
-''' + _app_js + '''
-setTimeout(() => {
-  const turn = getEl('threadInner').querySelector('[data-turn="t1"]');
-  const toolsBox = turn && turn.querySelector('.tools');
-  const progBox = turn && turn.querySelector('.build-progress');
-  getEl('send').trigger('click');
-  getEl('modelChip').trigger('click');
-  const menuBefore = getEl('modelMenu').textContent;
-  const g2 = getEl('modelMenu').querySelectorAll('.picker-toggle')[1];
-  if (g2) g2.trigger('click');
-  const menuAfter = getEl('modelMenu').textContent;
-  getEl('openSettings').trigger('click');
-  const p2Nav = getEl('settingsBody').querySelectorAll('.nav-item')[2];
-  if (p2Nav) p2Nav.trigger('click');
-  const addBtn = getEl('settingsBody').querySelector('.add-provider-btn');
-  if (addBtn) addBtn.trigger('click');
-  const ok = sent.length >= 3
-    && sent[0][0] === 'ready'
-    && sent[1][0] === 'stop'
-    && sent.some((s) => s[0] === 'add_provider' && s[1].provider === 'p2')
-    && document.documentElement.dataset.theme === 'dark'
-    && toolsBox && toolsBox.textContent.includes('Read wikipedia.org · Raspberry Pi · 2 steps')
-    && toolsBox.textContent.includes('Searched the web for “Pi 5” · 3')
-    && progBox && progBox.textContent.includes('extrude base') && progBox.textContent.includes('2 / 4')
-    && menuBefore.includes('Model One') && !menuBefore.includes('Model Two') && !menuBefore.includes('Model Three')
-    && menuAfter.includes('Model One') && menuAfter.includes('Model Two') && !menuAfter.includes('Model Three')
-    && getEl('settingsBody').textContent.includes('Custom Cloud');
-  if (!ok) console.error('FAIL', { sent, tools: toolsBox && toolsBox.textContent, prog: progBox && progBox.textContent, menuBefore, menuAfter });
-  process.exit(ok ? 0 : 1);
-}, 350);
-'''
+}, 60);
+''' + _app_js
     _res_app = _subprocess.run([_node_bin, '-'], input=_app_probe, encoding='utf-8', capture_output=True, text=True, timeout=10)
     assert _res_app.returncode == 0, (_res_app.stdout, _res_app.stderr)
 
@@ -4488,5 +4659,32 @@ assert not e2e._busy()
 assert H.last_ai()['status'] == 'stopped' and H.last_ai()['attempts'] == []
 assert len(_c_stop.messages) == _msgs_before_stop
 assert H.design.userParameters.d['stop_w'].expression == '40 mm'
+
+# 23. Service host bridge: background service thread calls Fusion main-thread operations via TOOL_EVENT_ID
+_svc_host = e2e._service_host()
+assert 'parameters' in _svc_host.dsl_spec() and 'timeline' in _svc_host.dsl_spec()
+assert _svc_host.validate_dsl(_stop_dsl(50))['valid'] is True
+assert _svc_host.validate_dsl({'parameters': {}, 'timeline': []})['valid'] is False
+
+
+def _call_on_bg(fn):
+    box = {}
+    t = threading.Thread(target=lambda: box.update(res=fn()), daemon=True)
+    t.start()
+    H.pump(lambda: not t.is_alive())
+    t.join(1)
+    return box['res']
+
+
+_cur_res = _call_on_bg(_svc_host.get_current_dsl)
+assert _cur_res['version'] == 1 and _cur_res['dsl']['parameters']['stop_w'] == '40 mm'
+_prm_res = _call_on_bg(lambda: _svc_host.set_parameter('stop_w', '55 mm'))
+assert _prm_res == {'ok': True, 'name': 'stop_w', 'expression': '55 mm', 'version': 1}
+assert H.design.userParameters.d['stop_w'].expression == '55 mm'
+_bom_res = _call_on_bg(_svc_host.get_bom)
+assert 'rows' in _bom_res
+_bld_res = _call_on_bg(lambda: _svc_host.build_dsl(_stop_dsl(65), False, None))
+assert _bld_res['ok'] is True and _bld_res['version'] == 2
+assert H.design.userParameters.d['stop_w'].expression == '65 mm'
 
 print('ok')

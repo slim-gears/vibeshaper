@@ -35,6 +35,9 @@ COORDINATES (world, Z is up)
 - plane "xz": front. Sketch point [a, b] = world (X=a, Z=b). Positive extrude distance goes toward +Y.
 - plane "yz": side.  Sketch point [a, b] = world (Y=a, Z=b). Positive extrude distance goes toward +X.
 - "offset" moves the sketch plane along its normal: plane "xy" with offset "h" sketches at Z = h.
+- To center an extrusion of length "w" across the origin (e.g. over a centered base spanning -w/2 to +w/2),
+  set the sketch "offset": "-w / 2" and extrude "distance": "w" (never "offset": "w / 2" with positive "w", which extrudes from +w/2 to +3w/2 off the side!).
+- To cut through a plate extruded from 0 to +t: if the cut sketch is on the top face ("offset": "t"), extrude "distance": "-t" (negative!); if at offset 0, extrude "distance": "t" (positive!).
 
 OPERATIONS (Each timeline step must contain ONLY its required keys!):
 """
@@ -301,6 +304,12 @@ def generate(provider_id, values, model, messages, think=False, tries=3, on_chun
     tool_defs = [providers.ToolDef(t['name'], t['description'], t['parameters']) for t in tools] \
         if tools and run_tool else None
     used = 0
+    stop_tools = False
+    seen_calls = {
+        (tc.get('name'), json.dumps(tc.get('arguments') or {}, sort_keys=True))
+        for m in messages if m.get('role') == 'assistant'
+        for tc in (m.get('tool_calls') or ())
+    }
     tool_trace = []
     request = next((m.get('content', '') for m in reversed(messages) if m.get('role') == 'user'), '')
     err = None
@@ -320,7 +329,7 @@ def generate(provider_id, values, model, messages, think=False, tries=3, on_chun
             if on_chunk:
                 on_chunk(kind, chunk)
 
-        offer = tool_defs if tool_defs and used < max_tool_calls else None
+        offer = tool_defs if tool_defs and used < max_tool_calls and not stop_tools else None
         options = providers.GenerateOptions(think=bool(think), response_schema=dsl.JSON_SCHEMA, tools=offer)
         try:
             reply = prov.generate(model, messages, dict(values or {}), options, on_chunk=intercept_chunk,
@@ -345,9 +354,14 @@ def generate(provider_id, values, model, messages, think=False, tries=3, on_chun
                 if stopped():
                     raise InterruptedError('Generation cancelled by user')
                 used += 1
+                call_key = (c.name, json.dumps(c.arguments or {}, sort_keys=True))
                 if used > max_tool_calls:
                     result = {'error': 'No more tool calls for this request. Reply with the JSON design now.'}
+                elif c.arguments and call_key in seen_calls:
+                    stop_tools = True
+                    result = {'error': 'Already called this tool with these exact arguments; use the earlier result and output the complete JSON design now.'}
                 else:
+                    seen_calls.add(call_key)
                     result = run_tool(c.name, c.arguments)
                 imgs = result.get('images') if isinstance(result, dict) and isinstance(result.get('images'), list) else None
                 body = {k: v for k, v in result.items() if k != 'images'} if imgs else result

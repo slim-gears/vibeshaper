@@ -372,21 +372,12 @@ def label(name, args, result):
     return f'{what} (failed: {err})' if err else what
 
 
-PROMPT = """LOOKING UP REAL-WORLD DIMENSIONS ON THE WEB
-- You have `web_search` and `fetch_web_page` to look up real-world objects, standard parts, electronics boards,
-  batteries, mounts, or mechanical specifications on the web.
-- Whenever the user's request names a real-world product or standard part whose exact dimensions are not already
-  in your built-in shapes (e.g. "Raspberry Pi 5 case", "18650 battery holder", "GoPro mount", "Arduino Uno tray",
-  "VESA 75/100 adapter"), search for its dimensions and mounting hole spacings first instead of guessing."""
-
-
 class WebToolkit(BaseToolkit):
     """Zero-config web search and page text extraction for real-world object specs and dimensions."""
     id = 'web'
     name = 'Web search'
     order = 20
     main_thread = False
-    prompt = PROMPT
 
     def tools(self):
         return [dict(t) for t in TOOL_SPECS]

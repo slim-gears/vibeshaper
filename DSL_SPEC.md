@@ -280,6 +280,7 @@ Ready-made parametric parts and features in `shapes/`. Each expands into ordinar
   Cuts standard clearance holes for metric bolts into the existing body, with the head or nut pocket sized from ISO tables;
   use it instead of drawing bolt holes, counterbores or nut traps by hand. Put the sketch plane (plane + offset) on the face
   the bolt enters; "depth" is signed like an extrude distance (negative cuts against the plane's normal, e.g. down from a top face).
+  IMPORTANT: If "depth" is negative (e.g. "-base_thick" cutting down in -Z), you MUST set "offset": "base_thick" so the hole starts on the top face (not at z=0 in empty air)! If omitting "offset" (starting at 0), "depth" must be positive ("base_thick").
   The pocket is cut at that face. The step's "id" names the hole cut.
   Optional "screw": {"length": length, "head": "socket"|"button"|"countersunk", "nut": "none"|"hex"|"nyloc"|"t_nut_20"|"t_nut_30"|"t_nut_40"|"insert",
    "washer": true|false} puts one screw per hole (and per copy a pattern makes) into the bill of materials. "length" is the

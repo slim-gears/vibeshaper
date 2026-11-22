@@ -31,7 +31,9 @@ def _api_error(e: urllib.error.HTTPError) -> str:
 
 def _can_think(mid: str) -> bool:
     low = mid.lower()
-    return any(x in low for x in ('claude-3-7', 'claude-4', 'claude-sonnet-4', 'claude-opus-4', 'claude-haiku-4'))
+    if any(x in low for x in ('claude-2', 'claude-3-0', 'claude-3-5', 'claude-3-haiku', 'claude-3-sonnet', 'claude-3-opus')):
+        return False
+    return low.startswith('claude-')
 
 
 def _to_anthropic(messages):
@@ -60,20 +62,22 @@ def _to_anthropic(messages):
             else:
                 out.append({'role': 'user', 'content': [block]})
         elif role == 'assistant':
-            blocks = []
+            think_blocks, tool_blocks = [], []
             for c in m.get('tool_calls') or []:
                 ex = c.get('extra') or {}
                 if ex.get('thinking'):
-                    blocks.append({'type': 'thinking', 'thinking': ex['thinking'],
-                                   **({'signature': ex['signature']} if ex.get('signature') else {})})
-                blocks.append({
+                    think_blocks.append({'type': 'thinking', 'thinking': ex['thinking'],
+                                         **({'signature': ex['signature']} if ex.get('signature') else {})})
+                if ex.get('redacted_thinking'):
+                    think_blocks.append({'type': 'redacted_thinking', 'data': ex['redacted_thinking']})
+                tool_blocks.append({
                     'type': 'tool_use',
                     'id': c.get('id') or 'toolu_1',
                     'name': c['name'],
                     'input': c.get('arguments') or {},
                 })
-            if m.get('content'):
-                blocks.insert(0, {'type': 'text', 'text': m['content']})
+            text_blocks = [{'type': 'text', 'text': m['content']}] if m.get('content') else []
+            blocks = think_blocks + text_blocks + tool_blocks
             out.append({'role': 'assistant', 'content': blocks or [{'type': 'text', 'text': ''}]})
         else:
             if imgs:
@@ -160,14 +164,12 @@ class AnthropicProvider(BaseProvider):
         think = bool(opts.think and _can_think(model))
         payload: Dict[str, Any] = {
             'model': model.strip(),
-            'max_tokens': 16384 if think else 8192,
+            'max_tokens': 32000 if _can_think(model) else 8192,
             'messages': ant_msgs,
             'stream': True,
         }
         if think:
-            payload['thinking'] = {'type': 'enabled', 'budget_tokens': 4096}
-        else:
-            payload['temperature'] = 0.2
+            payload['thinking'] = {'type': 'enabled', 'budget_tokens': 8192}
         if system:
             payload['system'] = system
         if opts.tools:
@@ -192,11 +194,15 @@ class AnthropicProvider(BaseProvider):
                 if stop_event and stop_event.is_set():
                     raise InterruptedError('Generation cancelled by user')
                 msg = _api_error(e)
-                if 'thinking' in payload and 'thinking' in msg.lower():
+                low = msg.lower()
+                if 'thinking' in payload and 'thinking' in low:
                     log(f'VibeShaper: {model} rejected thinking ({msg}); retrying without it')
                     payload.pop('thinking', None)
+                    resp = open_stream()
+                elif 'max_tokens' in low and payload.get('max_tokens', 0) > 8192:
                     payload['max_tokens'] = 8192
-                    payload['temperature'] = 0.2
+                    if 'thinking' in payload:
+                        payload['thinking'] = {'type': 'enabled', 'budget_tokens': 4096}
                     resp = open_stream()
                 else:
                     raise RuntimeError(f'Anthropic: {msg}')
@@ -209,6 +215,7 @@ class AnthropicProvider(BaseProvider):
 
         out, thinking_chars = [], 0
         blocks: Dict[int, Dict[str, Any]] = {}
+        stop_reason = None
         try:
             with resp:
                 if on_open:
@@ -231,14 +238,32 @@ class AnthropicProvider(BaseProvider):
                     if etype == 'error':
                         err = ev.get('error') or {}
                         raise RuntimeError(f"Anthropic: {err.get('message', err)}")
+                    elif etype == 'message_delta':
+                        sr = (ev.get('delta') or {}).get('stop_reason')
+                        if sr:
+                            stop_reason = sr
                     elif etype == 'content_block_start':
                         idx = int(ev.get('index', 0))
                         cb = ev.get('content_block') or {}
                         btype = cb.get('type')
                         if btype == 'tool_use':
-                            blocks[idx] = {'type': 'tool_use', 'id': cb.get('id') or '', 'name': cb.get('name') or '', 'json': ''}
+                            init_in = cb.get('input')
+                            init_json = json.dumps(init_in) if isinstance(init_in, dict) and init_in else ''
+                            blocks[idx] = {'type': 'tool_use', 'id': cb.get('id') or '', 'name': cb.get('name') or '', 'json': init_json}
                         elif btype == 'thinking':
-                            blocks[idx] = {'type': 'thinking', 'thinking': '', 'signature': ''}
+                            th0 = cb.get('thinking') or ''
+                            if th0:
+                                thinking_chars += len(th0)
+                                if on_chunk:
+                                    on_chunk('thought', th0)
+                            blocks[idx] = {'type': 'thinking', 'thinking': th0, 'signature': cb.get('signature') or ''}
+                        elif btype == 'redacted_thinking':
+                            blocks[idx] = {'type': 'redacted_thinking', 'data': cb.get('data') or ''}
+                        elif btype == 'text' and cb.get('text'):
+                            txt0 = cb['text']
+                            out.append(txt0)
+                            if on_chunk:
+                                on_chunk('text', txt0)
                     elif etype == 'content_block_delta':
                         idx = int(ev.get('index', 0))
                         delta = ev.get('delta') or {}
@@ -269,6 +294,7 @@ class AnthropicProvider(BaseProvider):
             raise
 
         thought_block = next((b for b in blocks.values() if b.get('type') == 'thinking' and b.get('thinking')), None)
+        redacted_block = next((b for b in blocks.values() if b.get('type') == 'redacted_thinking' and b.get('data')), None)
         calls = []
         for idx in sorted(blocks):
             b = blocks[idx]
@@ -279,8 +305,11 @@ class AnthropicProvider(BaseProvider):
             except ValueError:
                 args = {}
             extra = {}
-            if not calls and thought_block:
-                extra = {'thinking': thought_block['thinking'], 'signature': thought_block.get('signature', '')}
+            if not calls:
+                if thought_block:
+                    extra.update(thinking=thought_block['thinking'], signature=thought_block.get('signature', ''))
+                if redacted_block:
+                    extra['redacted_thinking'] = redacted_block['data']
             calls.append(ToolCall(b['id'] or f'toolu_{len(calls) + 1}', b['name'], args, extra))
 
         res_text = ''.join(out)
@@ -288,6 +317,10 @@ class AnthropicProvider(BaseProvider):
             log(f'VibeShaper: Anthropic asked for {len(calls)} tool calls (thinking {thinking_chars} chars)')
             return Reply(res_text, calls)
         if not res_text:
-            raise RuntimeError('Anthropic returned an empty response')
+            if think:
+                log(f'VibeShaper: Anthropic returned empty text with thinking enabled (stop_reason={stop_reason}, thinking={thinking_chars} chars); retrying without thinking')
+                return self.generate(model, messages, values, GenerateOptions(False, opts.response_schema, opts.tools),
+                                     on_chunk, stop_event, on_open, log)
+            raise ValueError(f'Anthropic returned an empty response (stop_reason={stop_reason}, thinking={thinking_chars} chars)')
         log(f'VibeShaper: got {len(res_text)} chars from Anthropic (thinking {thinking_chars} chars)')
         return res_text
