@@ -67,12 +67,14 @@ GitHub runs the same tests on Linux and Windows for every push and pull request.
 | `VibeShaper.py` | The add-in: Fusion commands, the panel bridge, settings, running builds and tools |
 | `llm.py` | Talking to the model: system prompt, retries, the tool loop, logging |
 | `dsl.py` | Validating the JSON design and executing its timeline in Fusion ([DSL_SPEC.md](DSL_SPEC.md)) |
+| `sync.py` | Deterministic CAD-to-DSL synchronization and component/timeline import from Fusion |
 | `chat.py` | Chats, versions and saving them in the document |
 | `bom.py` | The bill of materials of a design, as CSV; also runs on the command line |
 | `userdata.py` | Where settings and logs are kept |
-| `providers/` | Model provider plugins (Ollama, Gemini) |
-| `tools/` | Tool plugins the model can call (design inspection) |
-| `features/` | Feature plugins: DSL timeline operations (`sketch`, `extrude`, `fillet`, …) |
+| `providers/` | Model provider plugins (Ollama, Gemini, OpenAI, Anthropic) |
+| `tools/` | Tool plugins the model can call (design inspection, web search, viewport capture) |
+| `services/` | Background service plugins (e.g. local MCP server) |
+| `features/` | Feature plugins: DSL timeline operations (`sketch`, `extrude`, `fillet`, `offset_face`, …) |
 | `features/entities/` | Sketch entity plugins (`circle`, `center_rectangle`, `polygon`, …) |
 | `shapes/` | Shape plugins: ready-made parts as one timeline step — declarative `.json` macros (`*.json`) and Python subclasses (`*.py`) |
 | `palette/` | The chat panel |

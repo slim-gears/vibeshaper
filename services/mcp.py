@@ -22,7 +22,7 @@ except ImportError:
 
 DEFAULT_PORT = 18765
 PROTOCOL_VERSION = '2024-11-05'
-SERVER_INFO = {'name': 'vibeshaper-fusion360', 'version': '0.10.0'}
+SERVER_INFO = {'name': 'vibeshaper-fusion360', 'version': '0.11.0'}
 
 _RO_ANNOTATIONS = {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}
 _RW_ANNOTATIONS = {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}
@@ -106,6 +106,37 @@ BUILTIN_TOOLS: List[Dict[str, Any]] = [
         'description': 'Return the Bill of Materials (bought parts, fasteners, cut lengths, and made parts, plus CSV) for the current VibeShaper design.',
         'inputSchema': {'type': 'object', 'properties': {}},
         'annotations': dict(_RO_ANNOTATIONS),
+    },
+    {
+        'name': 'sync_dsl',
+        'description': (
+            'Deterministically inspect the active Fusion 360 design for manual user edits (changed or added user parameters, '
+            'edited sketch dimensions/curves, modified feature dimensions, moved components, and newly added timeline features) '
+            'and sync them back into the active version\'s VibeShaper JSON DSL in-place without rebuilding geometry.'
+        ),
+        'inputSchema': {'type': 'object', 'properties': {}},
+        'annotations': dict(_RW_ANNOTATIONS),
+    },
+    {
+        'name': 'import_dsl',
+        'description': (
+            'Deterministically import an existing Fusion 360 component (or the currently selected component / root design timeline) '
+            'and its user parameters into a VibeShaper chat as v1 JSON DSL in-place without rebuilding geometry.'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'component': {
+                    'type': 'string',
+                    'description': 'Optional component or occurrence name to import. If omitted, imports the current viewport selection or root design.',
+                },
+                'new_chat': {
+                    'type': 'boolean',
+                    'description': 'If true, always create a new chat for the imported component.',
+                },
+            },
+        },
+        'annotations': dict(_RW_ANNOTATIONS),
     },
 ]
 
@@ -201,6 +232,11 @@ def handle_rpc(msg: Dict[str, Any], host: ServiceHost) -> Optional[Dict[str, Any
                 res = host.set_parameter(str(args.get('name') or ''), str(args.get('expression') or ''))
             elif name == 'get_bom':
                 res = host.get_bom()
+            elif name == 'sync_dsl':
+                res = host.sync_dsl() if host.sync_dsl is not None else {'ok': False, 'error': 'sync_dsl is not available'}
+            elif name == 'import_dsl':
+                res = (host.import_dsl(args.get('component'), bool(args.get('new_chat', False)))
+                       if host.import_dsl is not None else {'ok': False, 'error': 'import_dsl is not available'})
             else:
                 res = host.run_tool(name, args)
             return ok(_format_tool_result(res))
@@ -444,6 +480,8 @@ def _make_offline_host(url: str) -> ServiceHost:
         set_parameter=lambda n, e: {'ok': False, 'error': not_open},
         get_bom=lambda: {'error': not_open},
         log=lambda *_: None,
+        sync_dsl=lambda: {'ok': False, 'error': not_open},
+        import_dsl=lambda component=None, new_chat=False: {'ok': False, 'error': not_open},
     )
 
 

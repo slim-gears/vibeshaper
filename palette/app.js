@@ -321,7 +321,13 @@
       h('div', { class: 'examples' }, EXAMPLES.map(([title, text]) =>
         h('button', { class: 'example', onclick: () => { setInput(text); $('input').focus(); } },
           h('b', { text: title }), h('span', { text: text.length > 78 ? text.slice(0, 76) + '…' : text })))),
-      h('div', { class: 'tip', text: 'Tip: paste DSL JSON starting with { to build it directly.' }));
+      h('div', { class: 'row', style: 'display:flex;justify-content:center;margin-top:8px' },
+        h('button', {
+          class: 'btn ghost', id: 'importDesign', type: 'button', disabled: S.busy,
+          title: 'Import the selected component (or the open design timeline) into this chat as a VibeShaper JSON DSL',
+          onclick: () => send('import_design'),
+        }, icon('refresh', 'i-sm'), 'Import from Fusion 360')),
+      h('div', { class: 'tip', text: 'Tip: paste DSL JSON starting with { to build it directly, or right-click any component in Fusion to import it.' }));
   }
 
   function renderTurn(t) {
@@ -430,6 +436,7 @@
     let how = 'Built';
     if (t.unchanged) how = 'Reviewed · no changes needed';
     else if (t.review) how = 'Reviewed & updated';
+    else if (t.kind === 'import') how = 'Imported from Fusion 360';
     else if (t.kind === 'json') how = 'Built from your JSON';
     else if (t.kind === 'restore') how = `Restored v${t.restored_from}`;
     const meta = [];
@@ -437,6 +444,7 @@
     if (!t.unchanged && pl && pl.mode === 'component' && pl.label) meta.push(`in ${pl.label}`);
     if (!t.unchanged && fc) meta.push(plural(fc, 'feature'));
     if (t.replaced) meta.push(`replaced v${t.replaced}`);
+    if (t.synced) meta.push(t.synced.toLowerCase());
 
     const okReview = canReview();
     return h('div', { class: 'result' + (isCurrent ? ' is-current' : '') },
@@ -444,6 +452,12 @@
         isCurrent ? icon('check', 'i-sm') : null, `v${t.version}`),
       h('span', { class: 'result-text' }, h('b', { text: how }), meta.length ? ' · ' + meta.join(' · ') : ''),
       h('span', { class: 'result-actions' },
+        v && isCurrent ? h('button', {
+          class: 'mini-btn sync-btn',
+          title: 'Sync manual parameter, sketch, and feature edits from Fusion 360 back into this DSL',
+          disabled: S.busy,
+          onclick: () => send('sync', { n: t.version }),
+        }, icon('refresh'), 'Sync') : null,
         v && isCurrent ? h('button', {
           class: 'mini-btn review-btn',
           title: okReview ? 'Capture views of this design and ask the model to review and refine it' : 'Select a vision-capable model (marked with the image icon) to review views',

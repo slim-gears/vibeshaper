@@ -25,8 +25,10 @@ When the `vibeshaper-fusion360` MCP tools are available, interact directly with 
 1. **Inspect the active 3D design & context:**
    - Call `get_overview` or `get_current_dsl` to inspect the active document, user selections, parameters, and current VibeShaper JSON DSL.
    - Use `list_components`, `get_component`, `list_bodies`, `get_body`, `list_sketches`, `get_sketch`, `get_timeline`, `get_feature`, `list_parameters`, `find`, `get_selection`, and `measure` when designing a part that mates with existing bodies in the open document.
-2. **Fast parameter tweaks:**
+2. **Fast parameter tweaks, sync & import:**
    - If the user only wants to adjust dimensions of the currently built VibeShaper part, call `set_parameter` directly instead of rebuilding from scratch.
+   - If the user edited parameters, sketches, or features manually in Fusion 360, call `sync_dsl` to pull their changes into the current version's DSL in-place.
+   - To adopt an existing manual Fusion 360 component or timeline into a VibeShaper DSL chat, call `import_dsl`.
 3. **Validate & build in Fusion 360:**
    - Call `validate_dsl` to verify JSON schema, sketch references, and parameter unit expressions.
    - Call `build_dsl` to build the design in Fusion 360 inside an atomic transaction (`new_chat: false` to update the active part, or `new_chat: true` to create a separate component). If a CAD operation fails, Fusion automatically rolls back and returns the exact kernel error — fix the DSL and call `build_dsl` again.

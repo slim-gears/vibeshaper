@@ -22,7 +22,10 @@ Unlike mesh-based generative 3D tools that produce uneditable STL/OBJ blobs, Vib
 
 * **Chat to Refine**: A docked chat panel keeps the whole conversation. Ask for a part, then say what to change ("make the flange thicker") and the model updates the same design.
 * **Regenerate in Place**: Each chat owns one timeline group. A new version replaces the previous one in a single undoable step, and if the rebuild fails, Fusion rolls it back so your previous version stays.
-* **Versions, JSON and Parameters at Hand**: Restore any earlier version, view or edit a version's JSON and build it, or tweak a parameter right in the panel without asking the model.
+* **Versions, JSON and Parameters at Hand**: Restore any earlier version, view, edit, or save a version's JSON (`.vshaper` / `.json`), insert saved designs via **Insert → Insert VibeShaper Design…**, or tweak a parameter right in the panel without asking the model.
+* **Two-Way Sync & Import**: Make manual edits in Fusion 360 (parameters, sketches, feature dimensions, or new timeline features) and click **Sync** to pull them back into your JSON DSL deterministically—or right-click any existing Fusion component to import it directly into VibeShaper.
+* **Visual Review**: Click **Review** on the active version with any vision-capable model to capture 4 viewport angles and automatically spot and fix geometric defects.
+* **Built-In MCP Server**: Expose Fusion 360 design inspection, viewport capture, parametric DSL building, BOM, sync, and import over a local MCP endpoint (`http://127.0.0.1:18765/mcp`) for external coding agents such as Antigravity, Claude Code, and Cursor.
 * **Chats Saved in Your Design**: Conversations are stored inside the Fusion document, so you can reopen a file later and keep refining it.
 * **Real Parametric B-Rep History**: Builds native Fusion 360 features organized in clean timeline groups.
 * **Fully Constrained Sketches**: Sketches evaluate to fully constrained (black curves, padlock icon in browser tree) with automated geometric constraints and driving dimensions.
@@ -126,6 +129,23 @@ VibeShaper keeps your settings (including API keys) and its logs in your user fo
 1. Obtain an API key from the [Anthropic Console](https://console.anthropic.com).
 2. Open **Settings → Anthropic Claude** and paste your **Anthropic API key** (or export `ANTHROPIC_API_KEY`).
 
+### Connecting External Agents via MCP
+VibeShaper includes a built-in Model Context Protocol (MCP) server (`services/mcp.py`) that runs on `http://127.0.0.1:18765/mcp` whenever Fusion 360 loads the add-in (even when the VibeShaper panel is closed). Configure or toggle it under **Settings → Services → MCP Server**.
+
+* **Streamable HTTP clients (Antigravity, Claude Code, Cursor):**
+  Point your MCP config (`mcp_config.json` / `.mcp.json`) at:
+  ```json
+  {
+    "mcpServers": {
+      "vibeshaper-fusion360": {
+        "url": "http://127.0.0.1:18765/mcp"
+      }
+    }
+  }
+  ```
+* **Stdio-only MCP clients:** Run `python services/mcp.py` as a stdio bridge to the running Fusion 360 add-in.
+* **Plugin bundle:** The repository ships ready-to-use manifests (`plugin.json`, `.claude-plugin/plugin.json`, `mcp_config.json`, `.mcp.json`) together with the `vibeshaper-dsl` skill (`skills/vibeshaper-dsl/SKILL.md`).
+
 ---
 
 ## 💬 Using the Chat Panel
@@ -141,7 +161,10 @@ VibeShaper keeps your settings (including API keys) and its logs in your user fo
   * Models that support tools (shown in the model list) decide for themselves what to look at.
   * Other models get a short summary of the design with each message instead.
 * **If something fails**: build errors are sent back to the model automatically (2 tries by default, see Settings). If it still fails, your previous version is untouched; click **Retry** or rephrase. Problems the model can't fix (such as Fusion refusing to remove the old version) are reported straight away.
-* **Edit JSON**: click **JSON** on the current version, edit it (`Ctrl+Enter` to build), and it becomes the next version. Older versions open read-only with **Restore**.
+* **Edit, Save & Insert JSON**: click **JSON** on the current version to edit (`Ctrl+Enter` to build) or **Save…** it as a `.vshaper` / `.json` file. Use **Insert → Insert VibeShaper Design…** in Fusion's toolbar to load a saved design into a new chat. Older versions open read-only with **Restore**.
+* **Sync Manual Fusion Edits**: after editing parameters in **Change Parameters**, adjusting sketches/feature dimensions, moving components, or adding new features in Fusion's timeline, click **Sync** on the active version card to update the JSON DSL in-place without calling an LLM or rebuilding geometry.
+* **Import Existing Components**: right-click any component or body in Fusion's Browser tree or viewport and choose **Import into VibeShaper** (or click **Import from Fusion 360** on a new chat) to adopt its parametric timeline and parameters into a VibeShaper DSL in-place. Right-clicking an already-managed component offers **Sync to VibeShaper**.
+* **Visual Review**: with a vision-capable model selected, click **Review** on the current version card to capture isometric, front, right, and top views and ask the model to fix any visual or geometric issues.
 * **Parameters**: expand **Parameters** above the message box and edit a value; Fusion updates immediately. The model is told about manual changes with your next message.
 * **Several parts**: **+** starts a new chat (a new part alongside the others); the title menu switches between chats in this design.
 * **Delete a chat**: in the title menu, point at a chat and click the trash icon. This removes the conversation and its versions from the design; the parts it built stay in your timeline as ordinary features.

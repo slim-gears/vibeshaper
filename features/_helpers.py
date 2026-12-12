@@ -3,8 +3,11 @@ from .base import AXES, JS_AXIS
 
 EDGE_SELECTORS = ('vertical', 'top', 'bottom', 'circular', 'all')
 FACE_SELECTORS = ('top', 'bottom', 'none', 'all')
+FACE_SURFACE_FILTERS = ('plane', 'cylinder', 'cone', 'sphere', 'torus', 'nurbs', 'non_planar', 'flanks')
+FACE_NORMALS = ('+x', '-x', '+y', '-y', '+z', '-z')
 FEATURE_FACE_SETS = {'all': 'faces', 'side': 'sideFaces', 'start': 'startFaces', 'end': 'endFaces'}
 EDGE_SELECTOR_KEYS = ('feature', 'faces', 'exclude', 'type', 'at', 'direction', 'on')
+FACE_SELECTOR_KEYS = ('feature', 'faces', 'exclude', 'surface', 'normal', 'at')
 
 JS_EDGES = {'anyOf': [
     {'enum': list(EDGE_SELECTORS)},
@@ -16,6 +19,18 @@ JS_EDGES = {'anyOf': [
         'at': {'enum': ['top', 'bottom']},
         'direction': JS_AXIS,
         'on': {'type': 'string'},
+    }},
+]}
+
+JS_FACES = {'anyOf': [
+    {'enum': list(FACE_SELECTORS)},
+    {'type': 'object', 'properties': {
+        'feature': {'type': 'string'},
+        'faces': {'enum': list(FEATURE_FACE_SETS)},
+        'exclude': {'type': ['string', 'array'], 'items': {'type': 'string'}},
+        'surface': {'enum': list(FACE_SURFACE_FILTERS)},
+        'normal': {'enum': list(FACE_NORMALS)},
+        'at': {'enum': ['top', 'bottom']},
     }},
 ]}
 
@@ -78,6 +93,34 @@ def check_edges(edges, where, features, sketches=()):
         raise ValueError(f'{where}: edges.at must be "top" or "bottom"')
     if edges.get('direction', 'z') not in AXES:
         raise ValueError(f'{where}: edges.direction must be one of {AXES}')
+
+
+def check_faces(faces, where, features, allow_none=False):
+    allowed_str = FACE_SELECTORS if allow_none else tuple(s for s in FACE_SELECTORS if s != 'none')
+    if isinstance(faces, str):
+        if faces not in allowed_str:
+            raise ValueError(f'{where}: face selector must be one of {allowed_str} or an object')
+        return
+    if not isinstance(faces, dict):
+        raise ValueError(f'{where}: faces must be a string or an object')
+    extra = [k for k in faces if k not in FACE_SELECTOR_KEYS]
+    if extra:
+        raise ValueError(f'{where}: unknown face selector keys {extra}; allowed: {FACE_SELECTOR_KEYS}')
+    excl = faces.get('exclude', [])
+    refs = ([faces['feature']] if 'feature' in faces else []) + ([excl] if isinstance(excl, str) else list(excl))
+    for fid in refs:
+        if fid not in features:
+            raise ValueError(f'{where}: faces refer to feature {fid!r}, which is not defined earlier')
+    if faces.get('faces', 'all') not in FEATURE_FACE_SETS:
+        raise ValueError(f'{where}: faces.faces must be one of {tuple(FEATURE_FACE_SETS)}')
+    if 'faces' in faces and 'feature' not in faces:
+        raise ValueError(f'{where}: faces.faces needs faces.feature')
+    if 'surface' in faces and faces['surface'] not in FACE_SURFACE_FILTERS:
+        raise ValueError(f'{where}: faces.surface must be one of {FACE_SURFACE_FILTERS}')
+    if 'normal' in faces and str(faces['normal']).lower() not in FACE_NORMALS:
+        raise ValueError(f'{where}: faces.normal must be one of {FACE_NORMALS}')
+    if 'at' in faces and faces['at'] not in ('top', 'bottom'):
+        raise ValueError(f'{where}: faces.at must be "top" or "bottom"')
 
 
 def get_body(root, target, features):
@@ -221,8 +264,37 @@ def select_edges(body, sel, features=None, sketches=None):
     return matched
 
 
-def select_faces(body, sel):
-    import adsk.core
+def _surface_type_code(face):
+    geo = getattr(face, 'geometry', None)
+    return getattr(geo, 'surfaceType', None)
+
+
+def _surface_constants():
+    try:
+        import adsk.core
+        st = adsk.core.SurfaceTypes
+        return {
+            'plane': getattr(st, 'PlaneSurfaceType', 0),
+            'cylinder': getattr(st, 'CylinderSurfaceType', 1),
+            'cone': getattr(st, 'ConeSurfaceType', 2),
+            'sphere': getattr(st, 'SphereSurfaceType', 3),
+            'torus': getattr(st, 'TorusSurfaceType', 4),
+            'nurbs': getattr(st, 'NurbsSurfaceType', 7),
+        }
+    except Exception:
+        return {'plane': 0, 'cylinder': 1, 'cone': 2, 'sphere': 3, 'torus': 4, 'nurbs': 7}
+
+
+def _match_surface(face, surface_filter, st_map):
+    code = _surface_type_code(face)
+    if surface_filter == 'non_planar':
+        return code != st_map['plane']
+    if surface_filter == 'flanks':
+        return code not in (st_map['plane'], st_map['cylinder'])
+    return code == st_map.get(surface_filter)
+
+
+def select_faces(body, sel, features=None):
     if isinstance(sel, str):
         if sel == 'top':
             sel = {'normal': '+z'}
@@ -237,40 +309,59 @@ def select_faces(body, sel):
     elif not isinstance(sel, dict):
         raise ValueError("face selector must be a string or object")
 
-    matched = []
-    norm_spec = sel.get('normal', '').lower()
-    for k in range(body.faces.count):
-        face = body.faces.item(k)
-        if face.geometry.surfaceType != adsk.core.SurfaceTypes.PlaneSurfaceType:
-            continue
-        try:
-            _, normal = face.evaluator.getNormalAtPoint(face.pointOnFace)
-        except Exception:
-            normal = face.geometry.normal
+    if 'feature' in sel:
+        candidates = feature_faces(features, sel['feature'], sel.get('faces', 'all'))
+    else:
+        candidates = [body.faces.item(k) for k in range(body.faces.count)]
 
-        match = False
-        if norm_spec == '+z' and normal.z > 0.8:
-            match = True
-        elif norm_spec == '-z' and normal.z < -0.8:
-            match = True
-        elif norm_spec == '+x' and normal.x > 0.8:
-            match = True
-        elif norm_spec == '-x' and normal.x < -0.8:
-            match = True
-        elif norm_spec == '+y' and normal.y > 0.8:
-            match = True
-        elif norm_spec == '-y' and normal.y < -0.8:
-            match = True
+    excl = sel.get('exclude') or []
+    for fid in [excl] if isinstance(excl, str) else excl:
+        bad = feature_faces(features, fid)
+        candidates = [f for f in candidates if not any(f == b for b in bad)]
 
-        if match:
-            matched.append(face)
+    st_map = _surface_constants()
+    surf = sel.get('surface')
+    if surf:
+        candidates = [f for f in candidates if _match_surface(f, surf, st_map)]
 
-    if norm_spec == '+z' and len(matched) > 1 and sel.get('at', 'top') == 'top':
+    norm_spec = str(sel.get('normal') or '').lower()
+    if norm_spec:
+        matched = []
+        for face in candidates:
+            if _surface_type_code(face) != st_map['plane']:
+                continue
+            try:
+                _, normal = face.evaluator.getNormalAtPoint(face.pointOnFace)
+            except Exception:
+                normal = face.geometry.normal
+
+            match = (
+                (norm_spec == '+z' and normal.z > 0.8)
+                or (norm_spec == '-z' and normal.z < -0.8)
+                or (norm_spec == '+x' and normal.x > 0.8)
+                or (norm_spec == '-x' and normal.x < -0.8)
+                or (norm_spec == '+y' and normal.y > 0.8)
+                or (norm_spec == '-y' and normal.y < -0.8)
+            )
+            if match:
+                matched.append(face)
+    else:
+        matched = list(candidates)
+
+    at = sel.get('at')
+    if norm_spec == '+z' and len(matched) > 1 and (at or 'top') == 'top':
         max_z = max(f.boundingBox.maxPoint.z for f in matched)
         matched = [f for f in matched if abs(f.boundingBox.maxPoint.z - max_z) < 0.05]
-    elif norm_spec == '-z' and len(matched) > 1 and sel.get('at', 'bottom') == 'bottom':
+    elif norm_spec == '-z' and len(matched) > 1 and (at or 'bottom') == 'bottom':
         min_z = min(f.boundingBox.minPoint.z for f in matched)
         matched = [f for f in matched if abs(f.boundingBox.minPoint.z - min_z) < 0.05]
+    elif not norm_spec and at in ('top', 'bottom') and len(matched) > 1:
+        if at == 'top':
+            max_z = max(f.boundingBox.maxPoint.z for f in matched)
+            matched = [f for f in matched if abs(f.boundingBox.maxPoint.z - max_z) < 0.05]
+        else:
+            min_z = min(f.boundingBox.minPoint.z for f in matched)
+            matched = [f for f in matched if abs(f.boundingBox.minPoint.z - min_z) < 0.05]
 
     return matched
 

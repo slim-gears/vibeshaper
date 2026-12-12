@@ -48,6 +48,55 @@ def _select_cylindrical_faces(body_or_feat, target_type='all', dia_cm=None, tol=
     return matched
 
 
+def _neg_len_expr(clr_val, ctx):
+    """Turn a positive (or already-negative) clearance into a negative Fusion length expression, or None if 0."""
+    clr_cm = ctx.cm(clr_val)
+    if abs(clr_cm) <= h.EPS:
+        return None
+    expr = ctx.ex(clr_val).strip()
+    if clr_cm < 0:
+        return expr
+    if re.fullmatch(r'[A-Za-z_]\w*|\d+(?:\.\d+)?(?:\s*[A-Za-z]+)?', expr):
+        return f'-{expr}'
+    return f'-({expr})'
+
+
+def _apply_thread_clearance(root, thread_feat, neg_expr):
+    """Push modeled thread faces inward by `neg_expr` using Fusion's Offset Face feature."""
+    import adsk.core
+
+    faces_coll = getattr(thread_feat, 'faces', None)
+    if not faces_coll or faces_coll.count == 0:
+        return None
+    all_faces = [faces_coll.item(k) for k in range(faces_coll.count)]
+    st_map = h._surface_constants()
+    non_planar = [f for f in all_faces if h._match_surface(f, 'non_planar', st_map)]
+    flanks = [f for f in all_faces if h._match_surface(f, 'flanks', st_map)]
+    top_flanks = sorted(flanks, key=lambda f: -(getattr(f, 'area', 0) or 0))[:2] if len(flanks) > 2 else []
+
+    candidates = []
+    seen_lens = set()
+    for group in (non_planar, flanks, top_flanks, all_faces):
+        if group and id(group) not in seen_lens:
+            # Skip duplicate sets of identical face objects
+            sig = tuple(id(f) for f in group)
+            if sig not in seen_lens:
+                seen_lens.add(sig)
+                candidates.append(group)
+
+    offset_feats = root.features.offsetFacesFeatures
+    last_err = None
+    for group in candidates:
+        try:
+            inp = offset_feats.createInput(list(group), adsk.core.ValueInput.createByString(neg_expr))
+            return offset_feats.add(inp)
+        except Exception as e:
+            last_err = e
+    if last_err is not None:
+        raise ValueError(f'thread clearance offset failed: {last_err}') from last_err
+    return None
+
+
 class ThreadFeature(BaseFeature):
     op = 'thread'
     name = 'Thread'
@@ -59,16 +108,19 @@ class ThreadFeature(BaseFeature):
         'designation': {'type': 'string'},
         'thread_class': {'type': 'string'},
         'diameter': JS_LEN,
+        'clearance': JS_LEN,
     }
     prompt = (
         'Thread:\n'
         '   {"op": "thread", "feature": feature_id (optional), "target": "internal"|"external"|"all" (optional), '
-        '"modeled": true|false (optional, default true), "designation": "M6x1" (optional)}'
+        '"modeled": true|false (optional, default true), "designation": "M6x1" (optional), '
+        '"clearance": length (optional, e.g. "0.15 mm" for 3D-printed threads; offsets thread faces inward)}'
     )
     rules = (
         '- To thread a hole, bore, or bolt, add a `thread` step specifying the cut feature: '
-        '`{"op": "thread", "feature": "bore_cut", "target": "internal", "designation": "M20x2.5"}`. '
-        'Physical 3D threads are modeled by default (`modeled: true`).'
+        '`{"op": "thread", "feature": "bore_cut", "target": "internal", "designation": "M20x2.5", "clearance": "0.15 mm"}`. '
+        'Physical 3D threads are modeled by default (`modeled: true`); set `"clearance"` (e.g. `"0.1 mm"`–`"0.2 mm"`) '
+        'on 3D-printed threads to offset the thread faces inward automatically.'
     )
 
     def validate(self, step, where, ctx):
@@ -77,6 +129,12 @@ class ThreadFeature(BaseFeature):
             raise ValueError(f'{where}: target must be one of ("internal", "external", "all")')
         if 'feature' in step and step['feature'] not in ctx.features:
             raise ValueError(f'{where}: feature {step["feature"]!r} not found in previous features')
+        clr = step.get('clearance') if 'clearance' in step else step.get('tolerance')
+        if clr is not None:
+            if isinstance(clr, bool) or not isinstance(clr, (str, int, float)):
+                raise ValueError(f'{where}: clearance must be a length')
+            if step.get('modeled', True) is False:
+                raise ValueError(f'{where}: clearance requires modeled: true (cosmetic threads have no 3D faces to offset)')
         if 'id' in step:
             ctx.features.add(step['id'])
 
@@ -117,6 +175,8 @@ class ThreadFeature(BaseFeature):
                            else 'ISO Metric profile')
         req_thread_type = step.get('thread_type') or def_thread_type
         is_modeled = step.get('modeled', True)
+        clr = step.get('clearance') if 'clearance' in step else step.get('tolerance')
+        neg_clr_expr = _neg_len_expr(clr, ctx) if (is_modeled and clr is not None) else None
 
         created_any = False
         for (is_int, _), face_list in groups.items():
@@ -176,6 +236,8 @@ class ThreadFeature(BaseFeature):
             inp.isModeled = bool(is_modeled)
             feat = thread_feats.add(inp)
             ctx.add_feature(step, feat)
+            if neg_clr_expr:
+                _apply_thread_clearance(ctx.root, feat, neg_clr_expr)
             created_any = True
 
         if not created_any:

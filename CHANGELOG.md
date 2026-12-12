@@ -4,6 +4,21 @@ All notable changes to VibeShaper (called PromptCAD up to 0.2.0). The format fol
 
 ## [Unreleased]
 
+## [0.11.0]
+
+### Added
+- **MCP Server service plugin & external agent plugin bundle (`services/mcp.py`).** Added an auto-discovered `services/` plugin architecture and a local Streamable HTTP MCP server (`http://127.0.0.1:18765/mcp`, plus a standalone `stdio` bridge) configurable under **Settings → Services → MCP Server**. External AI agents (Antigravity, Claude Code, Cursor) can inspect the open 3D design, capture viewport screenshots, validate/build parametric DSL designs, update parameters, read BOMs, and sync/import timelines. Includes bundled plugin manifests (`plugin.json`, `.claude-plugin/plugin.json`, `mcp_config.json`, `.mcp.json`, and `skills/vibeshaper-dsl/`).
+- **Deterministic Sync from Fusion 360 (`sync.py`).** Added a **Sync** button on the active version card (and `sync_dsl` MCP tool) that inspects live Fusion 360 user parameters, sketch dimensions/curves, offset planes, feature dimensions, moved component instances, and newly added timeline features and syncs manual edits back into the current version's DSL in-place without calling an LLM or rebuilding geometry.
+- **Import existing components/timelines & right-click context menu.** Right-clicking any component, occurrence, or body in Fusion 360 now offers **Import into VibeShaper** (or **Sync to VibeShaper** for VibeShaper-managed components), adopting existing Fusion timeline features and parameters into a chat as `v1` in-place. Also available via **Import from Fusion 360** in the chat panel and `import_dsl` in MCP.
+- **Offset Face feature (`offset_face`) and thread clearance (`clearance` / `tolerance`).** Added the `offset_face` timeline operation (`features/offset_face.py`) with feature- and surface-based face selectors (`"flanks"`, `"non_planar"`, `"plane"`, `"cylinder"`, `"normal"`, `"at"`), plus a `"clearance"` parameter (with `"tolerance"` alias) on modeled `thread` features that automatically applies a negative Offset Face to loosen 3D-printed threads.
+- **One-click Visual Review.** Added a **Review** button on the active version card (enabled for vision-capable models) that captures 4 viewport angles (iso, front, right, top) and asks the model to inspect and fix disconnected bodies, missing cuts, or alignment issues.
+- **Insert & Save VibeShaper designs + Fusion toolbar icons.** Added **Insert → Insert VibeShaper Design…** (`.vshaper`, `.json`) in Fusion's toolbar, a **Save…** button in the JSON editor sheet, and light/dark toolbar/menu icons (`resources/`, `AddInIcon.svg`).
+
+### Fixed
+- **Anthropic Claude & Ollama model compatibility.** Removed deprecated `temperature` on newer Anthropic models, fixed extended thinking + `max_tokens` (`32000`) and `redacted_thinking` handling in `providers/anthropic.py`, forwarded tool-call images in a user turn for Ollama vision templates, switched Ollama structured output to `'json'` to avoid sequential-key grammar blocks, and added a duplicate tool-call loop guard in `llm.py`.
+- **Component bounding boxes in design inspection.** `list_components` and `get_component` now include world-space occurrence `bbox` dimensions.
+- **Clean build error handling.** Suppressed Fusion's modal error popup during automatic self-healing retries and avoided duplicate assistant messages in the retry conversation.
+
 ## [0.10.0]
 
 ### Added
@@ -114,7 +129,9 @@ First public version.
 - **Pluggable tools**: toolkits are plugins in `tools/`, like providers.
 - Settings and logs are kept in the user's own folder (`%APPDATA%\PromptCAD`, `~/Library/Application Support/PromptCAD`), outside the add-in.
 
-[Unreleased]: https://github.com/slim-gears/vibeshaper/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/slim-gears/vibeshaper/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/slim-gears/vibeshaper/compare/v0.10.0...v0.11.0
+[0.10.0]: https://github.com/slim-gears/vibeshaper/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/slim-gears/vibeshaper/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/slim-gears/vibeshaper/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/slim-gears/vibeshaper/compare/v0.6.1...v0.7.0

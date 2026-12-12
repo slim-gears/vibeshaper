@@ -3726,7 +3726,7 @@ import features.entities as _ent_reg
 
 _all_feats = _feat_reg.get_all_features()
 _feat_ops = [f.op for f in _all_feats]
-assert len(_feat_ops) == 14
+assert len(_feat_ops) == 15
 assert [(f.order, f.op) for f in _all_feats] == sorted((f.order, f.op) for f in _all_feats)
 
 _all_ents = _ent_reg.get_all_entities()
@@ -4686,5 +4686,411 @@ assert 'rows' in _bom_res
 _bld_res = _call_on_bg(lambda: _svc_host.build_dsl(_stop_dsl(65), False, None))
 assert _bld_res['ok'] is True and _bld_res['version'] == 2
 assert H.design.userParameters.d['stop_w'].expression == '65 mm'
+
+# 24. Deterministic CAD-to-DSL Sync (parameters, edited sketches/features, moved components, new features)
+import sync as sync_mod
+
+# 24a. E2E in-place parameter sync via UI 'sync' action and MCP 'sync_dsl' service bridge (no rebuild)
+_builds_before_sync = H.builds
+H.design.userParameters.d['stop_w'].expression = '72 mm'
+H.act('sync')
+assert H.builds == _builds_before_sync  # updated in-place without rebuilding geometry in Fusion
+assert _c_stop.current_version()['n'] == 2
+assert _c_stop.current_version()['dsl']['parameters']['stop_w'] == '72 mm'
+assert _c_stop.pending_manual is not None and _c_stop.pending_manual['parameters']['stop_w'] == '72 mm'
+assert H.panel[-1]['type'] == 'toast' and '1 parameter' in H.panel[-1]['text']
+
+H.design.userParameters.d['stop_w'].expression = '78 mm'
+_mcp_sync = _call_on_bg(_svc_host.sync_dsl)
+assert _mcp_sync['ok'] is True and _mcp_sync['changed'] is True and _mcp_sync['parameters'] == ['stop_w']
+assert _c_stop.current_version()['dsl']['parameters']['stop_w'] == '78 mm'
+assert H.builds == _builds_before_sync
+
+# 24b. Comprehensive unit test of sync.sync_version on a simulated Fusion design with:
+# - modified & newly added user parameters
+# - edited sketch circle diameter + extra circle added in existing sketch
+# - edited extrude distance & fillet radius on existing features
+# - newly added manual timeline features (top-face sketch + extrude cut + vertical fillet + shell)
+# - moved component instance
+_sync_reg = {}
+
+
+def _mk_ent(tok, otype, **kw):
+    e = _NS(entityToken=tok, objectType=otype, isValid=True, deleted=False, **kw)
+    e.deleteMe = lambda: setattr(e, 'deleted', True) or True
+    _sync_reg[tok] = e
+    return e
+
+
+_up_w = _NS(name='part2_w', expression='55 mm', unit='mm')
+_up_h = _NS(name='part2_h', expression='part2_w / 2', unit='mm')
+_up_new = _NS(name='boss_d', expression='12 mm', unit='mm')
+_up_other = _NS(name='other_chat_p', expression='99 mm', unit='mm')
+
+# Sketch 's_base': originally had 1 circle of diameter '10 mm' at [0, 0];
+# user resized it to '14 mm' and drew a second circle of radius 0.3 cm (6 mm) at [1.5, -0.5] cm ([15, -5] mm)
+_c_orig = _mk_ent('tok-c1', 'adsk::fusion::SketchCircle',
+                  centerSketchPoint=_NS(geometry=_P(0, 0, 0)), radius=0.7, isConstruction=False)
+_c_added = _mk_ent('tok-c2', 'adsk::fusion::SketchCircle',
+                   centerSketchPoint=_NS(geometry=_P(1.5, -0.5, 0)), radius=0.3, isConstruction=False)
+_dim_c1 = _NS(entity=_c_orig, objectType='adsk::fusion::SketchDiameterDimension',
+              parameter=_NS(name='d1', expression='14 mm'))
+_sk_base_curves = _NS(sketchCircles=_Coll([_c_orig, _c_added]), sketchLines=_Coll([]),
+                      sketchArcs=_Coll([]), sketchFittedSplines=_Coll([]))
+_sk_base = _mk_ent('tok-sk-base', 'adsk::fusion::Sketch', name='s_base', is3D=False,
+                   referencePlane=_NS(name='XY'), origin=_P(0, 0, 0),
+                   sketchCurves=_sk_base_curves, sketchDimensions=_Coll([_dim_c1]))
+
+# Existing Extrude 'ext_base': originally distance '10 mm', user changed extentOne.distance to '20 mm'
+_ext_base = _mk_ent('tok-ext-base', 'adsk::fusion::ExtrudeFeature', name='Extrude1',
+                    operation=3, profile=_NS(parentSketch=_sk_base),
+                    extentOne=_NS(distance=_NS(expression='20 mm'), direction=0))
+
+# Manual new Sketch 'Sketch_top' on top face at Z = 2.0 cm (20 mm) with a boss_d circle
+_c_top = _mk_ent('tok-c-top', 'adsk::fusion::SketchCircle',
+                 centerSketchPoint=_NS(geometry=_P(0, 0, 0)), radius=0.6, isConstruction=False)
+_dim_top = _NS(entity=_c_top, objectType='adsk::fusion::SketchDiameterDimension',
+               parameter=_NS(name='d_top', expression='boss_d'))
+_sk_top_curves = _NS(sketchCircles=_Coll([_c_top]), sketchLines=_Coll([]),
+                     sketchArcs=_Coll([]), sketchFittedSplines=_Coll([]))
+_sk_top = _mk_ent('tok-sk-top', 'adsk::fusion::Sketch', name='Sketch_top', is3D=False,
+                  referencePlane=_NS(name='Face1', objectType='adsk::fusion::BRepFace', pointOnFace=_P(0, 0, 2.0)),
+                  origin=_P(0, 0, 2.0), sketchCurves=_sk_top_curves, sketchDimensions=_Coll([_dim_top]))
+
+# Manual new Extrude cut 'Extrude_cut' using Sketch_top, negative direction (-5 mm)
+_ext_cut = _mk_ent('tok-ext-cut', 'adsk::fusion::ExtrudeFeature', name='Extrude_cut',
+                   operation=1, profile=_NS(parentSketch=_sk_top),
+                   extentOne=_NS(distance=_NS(expression='5 mm'), direction=1))
+
+# Manual new Fillet on vertical edges with radius '2 mm'
+_v_edge = _NS(geometry=_NS(curveType=1, startPoint=_P(1, 1, 0), endPoint=_P(1, 1, 2)))
+_fillet_new = _mk_ent('tok-fil-new', 'adsk::fusion::FilletFeature', name='Fillet1',
+                      edgeSets=_Coll([_NS(radius=_NS(expression='2 mm'), edges=_Coll([_v_edge]))]))
+
+_g_name = 'VibeShaper · SyncTest · v1 [st1]'
+_grp_obj = _NS(name=_g_name, isValid=True)
+_tl_items = _Coll([
+    _NS(index=0, isGroup=False, isSuppressed=False, isRolledBack=False, entity=_sk_base, parentGroup=_grp_obj),
+    _NS(index=1, isGroup=False, isSuppressed=False, isRolledBack=False, entity=_ext_base, parentGroup=_grp_obj),
+    _NS(index=2, isGroup=False, isSuppressed=False, isRolledBack=False, entity=_sk_top, parentGroup=None),
+    _NS(index=3, isGroup=False, isSuppressed=False, isRolledBack=False, entity=_ext_cut, parentGroup=None),
+    _NS(index=4, isGroup=False, isSuppressed=False, isRolledBack=False, entity=_fillet_new, parentGroup=None),
+])
+_grp_obj.count = 2
+_grp_obj.item = lambda i: _tl_items.item(i)
+_grp_obj.index = 0
+
+_sync_root = _NS(name='Root', entityToken='tok-sync-root', sketches=_Coll([_sk_base, _sk_top]), occurrences=_Coll([]))
+for _e in (_sk_base, _ext_base, _sk_top, _ext_cut, _fillet_new):
+    _e.parentComponent = _sync_root
+
+_sync_design = _NS(
+    rootComponent=_sync_root,
+    userParameters=_Coll([_up_w, _up_h, _up_new, _up_other]),
+    allParameters=_Coll([_up_w, _up_h, _up_new, _up_other]),
+    timeline=_NS(count=_tl_items.count, item=lambda i: _tl_items.item(i),
+                 timelineGroups=_Coll([_grp_obj])),
+    findEntityByToken=lambda tok: [_sync_reg[tok]] if tok in _sync_reg else [],
+)
+
+_ver_to_sync = {
+    'n': 1,
+    'group_name': _g_name,
+    'param_map': {'w': 'part2_w', 'h': 'part2_h'},
+    'dsl': {
+        'name': 'sync_part',
+        'parameters': {'w': '40 mm', 'h': 'w / 2'},
+        'timeline': [
+            {'op': 'sketch', 'id': 's_base', 'plane': 'xy',
+             'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': '10 mm'}]},
+            {'op': 'extrude', 'id': 'ext_base', 'sketch': 's_base', 'distance': '10 mm', 'mode': 'new_body'},
+        ],
+    },
+}
+
+# Before sync: 3 loose user timeline items after the group
+assert dsl.user_features_after(_sync_design, _g_name) == 3
+
+_sres = dsl.sync_version(_sync_design, _ver_to_sync, other_fusion_params={'other_chat_p'})
+assert _sres['ok'] is True and _sres['changed'] is True
+assert set(_sres['parameters']) == {'w', 'boss_d'}  # 'h' stayed 'w / 2' after unmapping 'part2_w / 2'!
+assert _sres['edited_steps'] == 2  # s_base (resized circle + added circle) and ext_base (distance 10->20 mm)
+assert _sres['added_steps'] == 3   # sketch_top, extrude_cut, fillet
+
+_sd = _ver_to_sync['dsl']
+assert _sd['parameters'] == {'w': '55 mm', 'h': 'w / 2', 'boss_d': '12 mm'}
+assert _ver_to_sync['param_map']['boss_d'] == 'boss_d'
+assert _sd['timeline'][0]['entities'] == [
+    {'type': 'circle', 'center': [0, 0], 'diameter': '14 mm'},
+    {'type': 'circle', 'center': [15, -5], 'diameter': 6},
+]
+assert _sd['timeline'][1]['distance'] == '20 mm'
+assert _sd['timeline'][2] == {
+    'op': 'sketch', 'id': 'sketch_top', 'plane': 'xy', 'offset': '20 mm',
+    'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': 'boss_d'}],
+}
+assert _sd['timeline'][3] == {
+    'op': 'extrude', 'id': 'extrude_cut', 'sketch': 'sketch_top', 'distance': '-5 mm', 'mode': 'cut',
+}
+assert _sd['timeline'][4] == {'op': 'fillet', 'radius': '2 mm', 'edges': 'vertical'}
+
+# Once synced, those 3 loose timeline items are tracked in synced_tokens and no longer trigger the unsynced warning
+assert len(_ver_to_sync['synced_tokens']) == 3
+assert dsl.user_features_after(_sync_design, _g_name, _ver_to_sync['synced_tokens']) == 0
+
+# Re-running sync with no further changes is a clean no-op
+_sres2 = dsl.sync_version(_sync_design, _ver_to_sync, other_fusion_params={'other_chat_p'})
+assert _sres2['changed'] is False
+
+# Deleting the version also cleans up the synced loose entities so a future v2 doesn't duplicate them
+_grp_obj.deleteMe = lambda *_: True
+dsl.delete_version(_sync_design, _g_name, (), (), _ver_to_sync['synced_tokens'])
+assert _sk_top.deleted and _ext_cut.deleted and _fillet_new.deleted
+
+# 25. Import existing timeline or component into DSL + Right-click component context menu
+_bkt_comp = _NS(name='Bracket', entityToken='tok-comp-bkt', sketches=_Coll([]))
+_bkt_occ = _mk_ent('tok-occ-bkt', 'adsk::fusion::Occurrence', name='Bracket:1', component=_bkt_comp,
+                   transform2=_NS(translation=_P(3.0, 0.0, 0.0)))
+_bkt_c = _mk_ent('tok-bkt-c', 'adsk::fusion::SketchCircle',
+                 centerSketchPoint=_NS(geometry=_P(0, 0, 0)), radius=1.25, isConstruction=False)
+_bkt_dim = _NS(entity=_bkt_c, objectType='adsk::fusion::SketchDiameterDimension',
+               parameter=_NS(name='d_bkt', expression='bkt_dia'))
+_bkt_sk = _mk_ent('tok-bkt-sk', 'adsk::fusion::Sketch', name='s_bkt', is3D=False,
+                  referencePlane=_NS(name='XY'), origin=_P(0, 0, 0), parentComponent=_bkt_comp,
+                  sketchCurves=_NS(sketchCircles=_Coll([_bkt_c]), sketchLines=_Coll([]),
+                                   sketchArcs=_Coll([]), sketchFittedSplines=_Coll([])),
+                  sketchDimensions=_Coll([_bkt_dim]))
+_bkt_ext = _mk_ent('tok-bkt-ext', 'adsk::fusion::ExtrudeFeature', name='Extrude_bkt',
+                   operation=3, profile=_NS(parentSketch=_bkt_sk), parentComponent=_bkt_comp,
+                   extentOne=_NS(distance=_NS(expression='bkt_thick'), direction=0))
+_bkt_comp.sketches = _Coll([_bkt_sk])
+
+# Attach Bracket component & its timeline items to H.design
+H.design.userParameters.d['bkt_dia'] = _FParam(H.design.userParameters.d, 'bkt_dia', '25 mm')
+H.design.userParameters.d['bkt_thick'] = _FParam(H.design.userParameters.d, 'bkt_thick', '8 mm')
+H.design.reg['tok-occ-bkt'] = _bkt_occ
+H.design.reg['tok-bkt-sk'] = _bkt_sk
+H.design.reg['tok-bkt-ext'] = _bkt_ext
+H.design.rootComponent.occs.append(_bkt_occ)
+H.design.rootComponent.allOccurrences = _Coll(H.design.rootComponent.occs)
+for _ent_bkt in (_bkt_sk, _bkt_ext):
+    _tl_it = _TLItem(len(H.design.timeline.items), timeline=H.design.timeline)
+    _tl_it.entity = _ent_bkt
+    _tl_it.isGroup = False
+    _tl_it.isSuppressed = False
+    _tl_it.isRolledBack = False
+    _tl_it.parentGroup = None
+    H.design.timeline.items.append(_tl_it)
+
+# 25a. Direct dsl.import_design check on the Bracket occurrence
+_imp_direct = dsl.import_design(H.design, target_entity=_bkt_occ, other_fusion_params={'stop_w', 'cube_w', 'ring_w'})
+assert _imp_direct['ok'] is True and _imp_direct['title'] == 'Bracket'
+assert _imp_direct['occ_token'] == 'tok-occ-bkt'
+assert _imp_direct['placement'] == {'mode': 'component', 'label': 'Bracket'}
+assert _imp_direct['dsl']['parameters'] == {'bkt_dia': '25 mm', 'bkt_thick': '8 mm'}
+assert _imp_direct['dsl']['timeline'] == [
+    {'op': 'sketch', 'id': 's_bkt', 'plane': 'xy',
+     'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': 'bkt_dia'}]},
+    {'op': 'extrude', 'id': 'extrude_bkt', 'sketch': 's_bkt', 'distance': 'bkt_thick', 'mode': 'new_body'},
+]
+
+# 25b. Right-click context menu on unmanaged component shows "Import “Bracket” into VibeShaper"
+_menu_added = []
+_fake_menu_ctrls = _NS(
+    itemById=lambda cid: next((c for c in _menu_added if getattr(c, 'cid', None) == cid), None),
+    addCommand=lambda cdef: _menu_added.append(cdef) or cdef,
+)
+_ctx_cmd_defs = {}
+
+
+def _get_cmd_def(cid):
+    if cid not in _ctx_cmd_defs:
+        c = _NS(cid=cid, name='', execute=lambda: H.run_build() if cid == e2e.BUILD_ID else None)
+        _ctx_cmd_defs[cid] = c
+    return _ctx_cmd_defs[cid]
+
+
+e2e_app.userInterface.commandDefinitions.itemById = _get_cmd_def
+
+e2e._MarkingMenuDisplaying().notify(_NS(
+    selectedEntities=_Coll([_bkt_occ]),
+    linearMarkingMenu=_NS(controls=_fake_menu_ctrls),
+))
+assert len(_menu_added) == 1 and _menu_added[0].cid == e2e.CONTEXT_IMPORT_ID
+assert _menu_added[0].name == 'Import “Bracket” into VibeShaper'
+
+# Executing the right-click context command imports Bracket into a new chat as v1 in-place (no rebuild)
+_builds_before_imp = H.builds
+e2e._ContextImportExecute().notify(_NS())
+assert H.builds == _builds_before_imp
+_c_bkt = e2e._store().active()
+assert _c_bkt.title == 'Bracket'
+assert _c_bkt.target == {'mode': 'component', 'occ': 'tok-occ-bkt'}
+assert _c_bkt.current == 1 and _c_bkt.current_version()['source'] == 'import'
+assert _c_bkt.current_version()['dsl']['parameters']['bkt_dia'] == '25 mm'
+
+# 25c. Right-clicking the now-managed Bracket component offers "Sync “Bracket” to VibeShaper"
+_menu_added.clear()
+H.design.userParameters.d['bkt_dia'].expression = '30 mm'
+e2e._MarkingMenuDisplaying().notify(_NS(
+    selectedEntities=_Coll([_bkt_occ]),
+    linearMarkingMenu=_NS(controls=_fake_menu_ctrls),
+))
+assert len(_menu_added) == 1 and _menu_added[0].name == 'Sync “Bracket” to VibeShaper'
+e2e._ContextImportExecute().notify(_NS())
+assert _c_bkt.current_version()['dsl']['parameters']['bkt_dia'] == '30 mm'
+
+# 25d. Importing via MCP 'import_dsl' tool
+_mcp_imp = _call_on_bg(lambda: _svc_host.import_dsl('Bracket', True))
+assert _mcp_imp['ok'] is True and _mcp_imp['version'] == 1 and _mcp_imp['dsl']['parameters']['bkt_dia'] == '30 mm'
+
+# 26. offset_face feature plugin + thread clearance/tolerance parameter + sync
+_of_dsl = {
+    'name': 'threaded_bolt',
+    'parameters': {'dia': '10 mm', 'len': '20 mm', 'clr': '0.15 mm'},
+    'timeline': [
+        {'op': 'sketch', 'id': 's1', 'plane': 'xy',
+         'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': 'dia'}]},
+        {'op': 'extrude', 'id': 'shaft', 'sketch': 's1', 'distance': 'len', 'mode': 'new_body'},
+        {'op': 'thread', 'id': 'th1', 'feature': 'shaft', 'target': 'external', 'designation': 'M10x1.5', 'clearance': 'clr'},
+        {'op': 'offset_face', 'id': 'of1', 'faces': {'feature': 'th1', 'surface': 'flanks'}, 'distance': '-0.1 mm'},
+    ],
+}
+dsl.validate(_of_dsl)
+
+# 'tolerance' alias on thread also validates cleanly
+_of_tol = json.loads(json.dumps(_of_dsl))
+_of_tol['timeline'][2].pop('clearance')
+_of_tol['timeline'][2]['tolerance'] = '0.2 mm'
+dsl.validate(_of_tol)
+
+# Validation errors: modeled: false + clearance; unknown feature in offset_face; missing distance
+for _bad_step, _msg in [
+    ({'op': 'thread', 'feature': 'shaft', 'modeled': False, 'clearance': '0.15 mm'}, 'modeled: true'),
+    ({'op': 'offset_face', 'faces': {'feature': 'missing_f'}, 'distance': '-0.1 mm'}, 'not defined earlier'),
+    ({'op': 'offset_face', 'faces': 'top'}, 'missing distance'),
+    ({'op': 'offset_face', 'faces': 'none', 'distance': '-0.1 mm'}, 'face selector'),
+]:
+    _bad_d = {'parameters': {'dia': '10 mm'}, 'timeline': [
+        {'op': 'sketch', 'id': 's1', 'plane': 'xy', 'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': 'dia'}]},
+        {'op': 'extrude', 'id': 'shaft', 'sketch': 's1', 'distance': '10 mm', 'mode': 'new_body'},
+        _bad_step,
+    ]}
+    try:
+        dsl.validate(_bad_d)
+        raise AssertionError(f'expected ValueError ({_msg}) for {_bad_step}')
+    except ValueError as _ve:
+        assert _msg in str(_ve), f'expected {_msg!r} in {_ve!r}'
+
+# Execution tests for offset_face and thread clearance (verifying list[BRepFace] and fallback to flanks)
+_of_calls = []
+_f_plane = _NS(name='cap', geometry=_NS(surfaceType=0, normal=_P(0, 0, 1)), area=1.0,
+               boundingBox=_NS(minPoint=_P(0, 0, 2), maxPoint=_P(1, 1, 2)))
+_f_cyl = _NS(name='crest', geometry=_NS(surfaceType=1, radius=0.5, origin=_P(0, 0, 0), axis=_P(0, 0, 1)),
+             pointOnFace=_P(0.5, 0, 1), area=2.0,
+             evaluator=_NS(getNormalAtPoint=lambda p: (True, _P(1, 0, 0))))
+_f_flank1 = _NS(name='flank1', geometry=_NS(surfaceType=7), area=3.0)
+_f_flank2 = _NS(name='flank2', geometry=_NS(surfaceType=7), area=3.0)
+
+
+class _MockOffsetFeats:
+    def __init__(self, fail_if_cyl=False):
+        self.fail_if_cyl = fail_if_cyl
+
+    def createInput(self, faces, dist):
+        assert isinstance(faces, list), f'offsetFacesFeatures.createInput requires list[BRepFace], got {type(faces)}'
+        return _NS(faces=faces, distance=dist)
+
+    def add(self, inp):
+        if self.fail_if_cyl and any(f.geometry.surfaceType == 1 for f in inp.faces):
+            raise RuntimeError('ASM_FAIL: root/crest self-intersection')
+        _of_calls.append(([f.name for f in inp.faces], inp.distance))
+        return _NS(faces=_Coll(inp.faces), distance=_NS(expression=inp.distance))
+
+
+_mock_val_in = SimpleNamespace(createByString=lambda s: s)
+_saved_vi = getattr(sys.modules['adsk.core'], 'ValueInput', None)
+_saved_st = getattr(sys.modules['adsk.core'], 'SurfaceTypes', None)
+sys.modules['adsk.core'].ValueInput = _mock_val_in
+sys.modules['adsk.core'].SurfaceTypes = SimpleNamespace(
+    PlaneSurfaceType=0, CylinderSurfaceType=1, ConeSurfaceType=2,
+    SphereSurfaceType=3, TorusSurfaceType=4, NurbsSurfaceType=7,
+)
+try:
+    _mock_th_feat = _NS(faces=_Coll([_f_plane, _f_cyl, _f_flank1, _f_flank2]))
+    _of_root = _NS(
+        bRepBodies=_Coll([_NS(faces=_Coll([_f_plane, _f_cyl, _f_flank1, _f_flank2]))]),
+        features=_NS(offsetFacesFeatures=_MockOffsetFeats(fail_if_cyl=False)),
+    )
+    _of_ctx = _feat_reg.BuildContext(
+        root=_of_root, index=3, params={'clr': '0.15 mm'}, um=None,
+        sketches={}, features={'th1': _mock_th_feat}, last_feature=_mock_th_feat,
+        base_planes={}, axes_map={}, ops={}, world={},
+        ex=lambda v, u='mm': str(v).strip(),
+        cm=lambda v: float(str(v).replace('mm', '').strip()) / 10.0 if str(v).strip() != 'clr' else 0.015,
+        angle_ex=str, eval_count=float,
+    )
+    _feat_reg.get_feature('offset_face').execute(
+        {'op': 'offset_face', 'id': 'of1', 'faces': {'feature': 'th1', 'surface': 'flanks'}, 'distance': '-0.1 mm'},
+        _of_ctx,
+    )
+    assert _of_calls[-1] == (['flank1', 'flank2'], '-0.1 mm'), _of_calls[-1]
+    assert 'of1' in _of_ctx.features
+
+    # Thread clearance helper: tries non_planar first, falls back to flanks if ASM rejects crest/root cylinder
+    from features import thread as _th_mod
+    assert _th_mod._neg_len_expr('0.15 mm', _of_ctx) == '-0.15 mm'
+    assert _th_mod._neg_len_expr('-0.12 mm', _of_ctx) == '-0.12 mm'
+    assert _th_mod._neg_len_expr('clr', _of_ctx) == '-clr'
+    assert _th_mod._neg_len_expr('0 mm', _of_ctx) is None
+
+    _of_calls.clear()
+    _th_mod._apply_thread_clearance(_of_root, _mock_th_feat, '-0.15 mm')
+    assert _of_calls[-1] == (['crest', 'flank1', 'flank2'], '-0.15 mm')
+
+    _of_calls.clear()
+    _of_root.features.offsetFacesFeatures = _MockOffsetFeats(fail_if_cyl=True)
+    _th_mod._apply_thread_clearance(_of_root, _mock_th_feat, '-0.15 mm')
+    assert _of_calls[-1] == (['flank1', 'flank2'], '-0.15 mm')
+finally:
+    if _saved_vi is not None:
+        sys.modules['adsk.core'].ValueInput = _saved_vi
+    if _saved_st is not None:
+        sys.modules['adsk.core'].SurfaceTypes = _saved_st
+
+# Sync support: editing thread clearance OffsetFaces & manual OffsetFaces feature
+_sync_of_th = _mk_ent('tok-s-th', 'adsk::fusion::ThreadFeature', name='Thread1',
+                      isModeled=True, threadInfo=_NS(threadDesignation='M10x1.5', isInternal=False))
+_sync_of_clr = _mk_ent('tok-s-th-of', 'adsk::fusion::OffsetFacesFeature', name='OffsetFaces1',
+                       distance=_NS(expression='-0.22 mm'), faces=_Coll([_f_flank1]))
+_sync_of_manual = _mk_ent('tok-s-man-of', 'adsk::fusion::OffsetFacesFeature', name='OffsetFaces2',
+                          distance=_NS(expression='-0.25 mm'), faces=_Coll([_f_plane]))
+_sync_of_root = _NS(name='Root', entityToken='tok-sof-root', sketches=_Coll([]), occurrences=_Coll([]))
+for _e in (_sync_of_th, _sync_of_clr, _sync_of_manual):
+    _e.parentComponent = _sync_of_root
+_sof_g = _NS(name='VibeShaper · Bolt · v1 [b1]', isValid=True)
+_sof_items = _Coll([
+    _NS(index=0, isGroup=False, isSuppressed=False, isRolledBack=False, entity=_sync_of_th, parentGroup=_sof_g),
+    _NS(index=1, isGroup=False, isSuppressed=False, isRolledBack=False, entity=_sync_of_clr, parentGroup=_sof_g),
+    _NS(index=2, isGroup=False, isSuppressed=False, isRolledBack=False, entity=_sync_of_manual, parentGroup=None),
+])
+_sof_g.count = 2
+_sof_g.item = lambda i: _sof_items.item(i)
+_sof_g.index = 0
+_sof_design = _NS(
+    rootComponent=_sync_of_root, userParameters=_Coll([]), allParameters=_Coll([]),
+    timeline=_NS(count=_sof_items.count, item=lambda i: _sof_items.item(i), timelineGroups=_Coll([_sof_g])),
+    findEntityByToken=lambda tok: [_sync_reg[tok]] if tok in _sync_reg else [],
+)
+_sof_ver = {
+    'n': 1, 'group_name': _sof_g.name, 'param_map': {},
+    'dsl': {'name': 'bolt', 'parameters': {}, 'timeline': [
+        {'op': 'thread', 'id': 'th1', 'target': 'external', 'designation': 'M10x1.5', 'clearance': '0.15 mm'},
+    ]},
+}
+_sof_res = dsl.sync_version(_sof_design, _sof_ver)
+assert _sof_res['changed'] is True and _sof_res['edited_steps'] == 1 and _sof_res['added_steps'] == 1
+assert _sof_ver['dsl']['timeline'][0]['clearance'] == '0.22 mm'
+assert _sof_ver['dsl']['timeline'][1] == {'op': 'offset_face', 'faces': 'top', 'distance': '-0.25 mm'}
 
 print('ok')

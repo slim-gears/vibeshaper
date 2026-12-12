@@ -532,7 +532,7 @@ def find_group(design, group_name):
 _find_group = find_group
 
 
-def user_features_after(design, group_name):
+def user_features_after(design, group_name, synced_tokens=()):
     """Count timeline items after `group_name` that VibeShaper didn't make (they may depend on it).
 
     Returns 0 when the group is missing or the timeline can't be inspected.
@@ -542,6 +542,7 @@ def user_features_after(design, group_name):
         last_index = max((_group_end_index(g) for g in gs), default=-1)
         if last_index < 0:
             return 0
+        synced = set(synced_tokens or ())
         tl = design.timeline
         n = 0
         for k in range(tl.count):
@@ -555,6 +556,12 @@ def user_features_after(design, group_name):
             except Exception:
                 pname = ''
             if pname.startswith('VibeShaper'):
+                continue
+            try:
+                tok = getattr(getattr(obj, 'entity', None), 'entityToken', None)
+            except Exception:
+                tok = None
+            if tok and tok in synced:
                 continue
             n += 1
         return n
@@ -716,7 +723,7 @@ def _delete_group_contents(design, g):
     return True
 
 
-def delete_version(design, group_name, param_names=(), occurrences=()):
+def delete_version(design, group_name, param_names=(), occurrences=(), synced_tokens=()):
     """Remove a previous build: its timeline groups (with contents), the component occurrences it
     placed (by entity token; deleting the group usually removes them already) and its user parameters.
 
@@ -724,6 +731,13 @@ def delete_version(design, group_name, param_names=(), occurrences=()):
     Returns 'deleted', 'suppressed' (Fusion wouldn't delete it, so it is switched off
     instead) or False when the group no longer exists. Raises ReplaceError if neither works.
     """
+    for token in reversed(list(synced_tokens or ())):
+        ent = _find_entity(design, token)
+        try:
+            if ent is not None:
+                ent.deleteMe()
+        except Exception:
+            pass
     found = False
     groups = find_groups(design, group_name) if group_name else []
     if groups:
@@ -956,3 +970,24 @@ def execute(design, d, group_name='VibeShaper', comp=None, progress=None):
             pass
     return {'group_name': made_group, 'param_map': param_map, 'feature_count': feature_count,
             'occurrences': tokens}
+
+
+def sync_version(design, version, occ_token=None, other_fusion_params=None):
+    """Deterministically sync manual Fusion 360 edits back into `version` in-place."""
+    try:
+        from . import sync as _sync
+    except ImportError:
+        import sync as _sync
+    return _sync.sync_version(design, version, occ_token=occ_token, other_fusion_params=other_fusion_params)
+
+
+def import_design(design, target_entity=None, other_fusion_params=None, other_occ_tokens=None):
+    """Deterministically import an existing Fusion 360 component or timeline into a VibeShaper JSON DSL."""
+    try:
+        from . import sync as _sync
+    except ImportError:
+        import sync as _sync
+    return _sync.import_design(
+        design, target_entity=target_entity,
+        other_fusion_params=other_fusion_params, other_occ_tokens=other_occ_tokens,
+    )

@@ -132,7 +132,7 @@ A sketch step contains a non-empty `entities` array. Every entity may include an
 
 ## 5. Timeline Operations
 
-The `timeline` is an ordered array of step objects. Each step specifies `"op"` from the 14 core operations below or the shape plugins in Section 5.15.
+The `timeline` is an ordered array of step objects. Each step specifies `"op"` from the 15 core operations below or the shape plugins in Section 5.16.
 
 ### 5.1. `sketch` (Sketch)
 ```text
@@ -185,7 +185,16 @@ Shell (ONLY uses thickness and remove_faces! NEVER put radius or edges here!):
 - For hollow boxes or open containers, prefer `shell` with `remove_faces: "top"` over manual pocket cuts!
 - When making an open box with rounded corners: FIRST `extrude`, NEXT `fillet` the vertical corners, THEN `shell` the top face (or shell first, then fillet). They are two distinct steps!
 
-### 5.7. `circular_pattern` (Circular pattern)
+### 5.7. `offset_face` (Offset face)
+```text
+Offset Face (Press/Pull faces outward with positive distance or inward with negative distance for clearances):
+   {"op": "offset_face", "faces": "top"|"bottom"|"all"|face_object, "distance": length, "target": body_or_feature_id (optional)}
+   face_object: {"feature": step_id (optional), "faces": "all"|"side"|"start"|"end" (optional), "exclude": step_id or [ids] (optional), "surface": "plane"|"cylinder"|"cone"|"sphere"|"torus"|"nurbs"|"non_planar"|"flanks" (optional), "normal": "+x"|"-x"|"+y"|"-y"|"+z"|"-z" (optional), "at": "top"|"bottom" (optional)}
+```
+* **Step keys**: `op`, `id` *(optional unless required above)*, `faces`, `distance`, `target`
+- To add 3D-printing clearance to arbitrary faces (or mating walls/grooves), use `offset_face` with a negative `distance` (e.g. `"-0.15 mm"` pushes faces inward into the solid). For threads, prefer the `"clearance"` parameter directly on `thread`.
+
+### 5.8. `circular_pattern` (Circular pattern)
 ```text
 Circular Pattern:
    {"op": "circular_pattern", "feature": feature_id (optional), "axis": "z", "center": [a, b] (optional, default [0, 0]), "quantity": count, "angle": "360 deg"}
@@ -194,7 +203,7 @@ Circular Pattern:
 * **Step keys**: `op`, `id` *(optional unless required above)*, `feature`, `axis`, `center`, `quantity`, `angle`
 - For radial arrays (e.g. 6 bolt holes on a flange), draw ONE hole and use `circular_pattern`!
 
-### 5.8. `linear_pattern` (Linear pattern)
+### 5.9. `linear_pattern` (Linear pattern)
 ```text
 Linear Pattern:
    {"op": "linear_pattern", "feature": feature_id (optional), "direction": "x"|"y"|"z", "distance": spacing, "quantity": count,
@@ -202,15 +211,15 @@ Linear Pattern:
 ```
 * **Step keys**: `op`, `id` *(optional unless required above)*, `feature`, `direction`, `distance`, `quantity`, `direction2`, `distance2`, `quantity2`
 
-### 5.9. `thread` (Thread)
+### 5.10. `thread` (Thread)
 ```text
 Thread:
-   {"op": "thread", "feature": feature_id (optional), "target": "internal"|"external"|"all" (optional), "modeled": true|false (optional, default true), "designation": "M6x1" (optional)}
+   {"op": "thread", "feature": feature_id (optional), "target": "internal"|"external"|"all" (optional), "modeled": true|false (optional, default true), "designation": "M6x1" (optional), "clearance": length (optional, e.g. "0.15 mm" for 3D-printed threads; offsets thread faces inward)}
 ```
-* **Step keys**: `op`, `id` *(optional unless required above)*, `feature`, `target`, `modeled`, `designation`, `thread_class`, `diameter`
-- To thread a hole, bore, or bolt, add a `thread` step specifying the cut feature: `{"op": "thread", "feature": "bore_cut", "target": "internal", "designation": "M20x2.5"}`. Physical 3D threads are modeled by default (`modeled: true`).
+* **Step keys**: `op`, `id` *(optional unless required above)*, `feature`, `target`, `modeled`, `designation`, `thread_class`, `diameter`, `clearance`
+- To thread a hole, bore, or bolt, add a `thread` step specifying the cut feature: `{"op": "thread", "feature": "bore_cut", "target": "internal", "designation": "M20x2.5", "clearance": "0.15 mm"}`. Physical 3D threads are modeled by default (`modeled: true`); set `"clearance"` (e.g. `"0.1 mm"`–`"0.2 mm"`) on 3D-printed threads to offset the thread faces inward automatically.
 
-### 5.10. `mirror` (Mirror)
+### 5.11. `mirror` (Mirror)
 ```text
 Mirror:
    {"op": "mirror", "feature": feature_id (optional), "target": body_or_feature_id (optional), "plane": "xy"|"xz"|"yz"|"top"|"bottom", "offset": length (optional), "combine": true|false (optional, default true)}
@@ -218,7 +227,7 @@ Mirror:
 * **Step keys**: `op`, `id` *(optional unless required above)*, `feature`, `plane`, `offset`, `combine`, `target`
 - For symmetric designs, model ONE half and use `mirror` across "xz" or "yz" with `combine: true` to complete the full symmetric body!
 
-### 5.11. `combine` (Combine)
+### 5.12. `combine` (Combine)
 ```text
 Combine (Boolean):
    {"op": "combine", "target": body_or_feature_id (optional), "tools": [tool_id, ...], "mode": "cut"|"join"|"intersect", "keep_tools": false}
@@ -226,7 +235,7 @@ Combine (Boolean):
 * **Step keys**: `op`, `id` *(optional unless required above)*, `target`, `tools`, `mode`, `keep_tools`
 - To carve or combine separate bodies, use `combine` with `mode: "cut"` / `"join"` and list tool body IDs in `tools`.
 
-### 5.12. `sweep` (Sweep)
+### 5.13. `sweep` (Sweep)
 ```text
 Sweep:
    {"op": "sweep", "sketch": profile_sketch_id, "path": path_sketch_id, "mode": "new_body"|"join"|"cut"}
@@ -236,7 +245,7 @@ Sweep:
 - For hollow pipes or conduit: to ensure fluid can pass through, FIRST sweep the outer pipe body (`mode: "new_body"`), THEN sweep an inner bore circle with a smaller diameter along the path (`mode: "cut"`) so the pipe is hollow and has a through-bore from end to end.
 - When modeling a gusset rib against a round pipe or cylinder: rib sketch points MUST extend into the body centerline (e.g. at [0, 0] or into the wall), NOT stop on the outer radius. Because round cylinders curve away from the offset sketch plane, stopping at the outer radius causes floating gaps!
 
-### 5.13. `loft` (Loft)
+### 5.14. `loft` (Loft)
 ```text
 Loft:
    {"op": "loft", "sketches": [sketch_id_1, sketch_id_2, ...], "rails": [rail_sketch_id, ...] (optional), "centerline": centerline_sketch_id (optional), "closed": false (optional), "mode": "new_body"|"join"|"cut"|"intersect"}
@@ -245,7 +254,7 @@ Loft:
 - For smooth transitions between different cross-sections (e.g. a round-to-rectangular nozzle, tapered wing, horn, or ergonomic handle), draw each cross-section in its own offset `sketch` and blend them with `loft`.
 - Every guide rail in `loft` `"rails"` MUST touch the perimeter of EVERY cross-section in `"sketches"` at the exact same coordinates (`ASM_GUIDE_NOT_INTERSECT` occurs if a rail misses any intermediate profile); if you want a rail to curve between start and end profiles without matching an intermediate profile, omit the intermediate profile or use `"centerline"` instead.
 
-### 5.14. `coil` (Coil)
+### 5.15. `coil` (Coil)
 ```text
 Coil (Spring / Helix):
    {"op": "coil", "diameter": coil_dia, "pitch": pitch, "revolutions": count, "height": length (optional; any 2 of pitch, revolutions, height), "section_size": wire_dia, "section": "circle"|"square" (optional, default "circle"), "center": [x, y, z] (optional, default [0, 0, 0]), "clockwise": true|false (optional, default true), "axis": "z"|"x"|"y" (optional, default "z"), "mode": "new_body"|"join"|"cut" (optional, default "new_body")}
@@ -253,7 +262,7 @@ Coil (Spring / Helix):
 * **Step keys**: `op`, `id` *(optional unless required above)*, `diameter`, `pitch`, `revolutions`, `section_size`, `section`, `axis`, `center`, `mode`, `clockwise`
 - For springs, coils, or screw helices, use `coil` with `diameter` (major coil diameter), `section_size` (wire diameter), and `pitch` / `revolutions` (or `height`).
 
-### 5.15. Shapes (plugin steps)
+### 5.16. Shapes (plugin steps)
 Ready-made parametric parts and features in `shapes/`. Each expands into ordinary parameters and timeline steps before validation and build, prefixed by its required `"id"` (`<id>_...`). Every preset dimension can be overridden.
 
 #### `spur_gear` — Spur gear

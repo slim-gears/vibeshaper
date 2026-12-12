@@ -5,7 +5,7 @@ protocol server for external tools). It declares its own settings schema, starts
 to its saved values, and talks to VibeShaper exclusively through `ServiceHost`.
 """
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 try:
     from ..providers.base import SettingDef, clean_values
@@ -25,6 +25,8 @@ class ServiceHost:
     set_parameter: Callable[[str, str], Dict[str, Any]]
     get_bom: Callable[[], Dict[str, Any]]
     log: Callable[[str], None]
+    sync_dsl: Optional[Callable[[], Dict[str, Any]]] = None
+    import_dsl: Optional[Callable[..., Dict[str, Any]]] = None
 
 
 class BaseService:

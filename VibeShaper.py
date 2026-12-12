@@ -65,6 +65,7 @@ importlib.reload(chat)
 
 CMD_ID = 'VibeShaper_Generate'
 INSERT_ID = 'VibeShaper_Insert'
+CONTEXT_IMPORT_ID = 'VibeShaper_ContextImport'
 BUILD_ID = 'VibeShaper_Build'
 PALETTE_ID = 'VibeShaper_Palette'
 EVENT_ID = 'VibeShaper_Result'
@@ -94,6 +95,7 @@ _job = {}  # the one generation/build in flight (see _new_job)
 _job_ids = itertools.count(1)
 _ctx = {'store': None}  # chats of the active design
 _bom_target = {'chat_id': None, 'version_n': None}  # active BOM window target
+_context_target = {'entity': None, 'chat_id': None}  # entity right-clicked in Fusion's context menu
 _models_cache = {}  # provider id -> last fetched models: [{id, label, images, thinking, tools}]
 _tool_waits = {}  # tool request key -> {'event', 'result'}: worker threads waiting on the main thread
 _tool_keys = itertools.count(1)
@@ -626,6 +628,102 @@ def _service_main_call(op, payload=None, timeout=TOOL_TIMEOUT):
     return slot['result']
 
 
+def _sync_active_version(design, store):
+    """Deterministically sync manual Fusion 360 edits into the active chat's current version in-place."""
+    if _busy():
+        return {'ok': False, 'error': 'Wait for the current build to finish.'}
+    if not design or not store:
+        return {'ok': False, 'error': 'No Fusion 360 design is open.'}
+    c = store.active()
+    v = (_live_version(c, design) or c.current_version()) if c else None
+    if not c or not v:
+        return {'ok': False, 'error': 'There is no built design to sync yet.'}
+    other_params = {
+        p for ch in store.chats if ch.id != c.id
+        for vr in ch.versions for p in (vr.get('param_map') or {}).values()
+    }
+    try:
+        res = dsl.sync_version(design, v, occ_token=c.target.get('occ'), other_fusion_params=other_params)
+    except Exception as e:
+        return {'ok': False, 'error': f'Could not sync manual changes: {e}'}
+    if res.get('changed'):
+        c.note_manual_design(v['dsl'])
+        for t in reversed(c.turns):
+            if t.get('role') == 'assistant' and t.get('version') == v['n']:
+                t['synced'] = res['summary']
+                break
+        _save_store()
+        _emit_chat(c)
+        if _bom_target.get('chat_id') in (None, c.id):
+            _refresh_bom()
+    return res
+
+
+def _first_selected_entity():
+    try:
+        sels = _app().userInterface.activeSelections
+        if sels and sels.count > 0:
+            return sels.item(0).entity
+    except Exception:
+        pass
+    return None
+
+
+def _chat_for_occ_token(store, occ_token):
+    if not store or not occ_token:
+        return None
+    for ch in store.chats:
+        if ch.target.get('occ') == occ_token:
+            return ch
+        for vr in ch.versions:
+            if occ_token in (vr.get('occurrences') or ()):
+                return ch
+    return None
+
+
+def _import_into_chat(design, store, target_entity=None, new_chat=False):
+    """Deterministically import a Fusion 360 component or timeline into a VibeShaper chat in-place."""
+    if _busy():
+        return {'ok': False, 'error': 'Wait for the current build to finish.'}
+    if not design or not store:
+        return {'ok': False, 'error': 'No Fusion 360 design is open.'}
+    ent = target_entity if target_entity is not None else _first_selected_entity()
+    other_params = {
+        p for ch in store.chats
+        for vr in ch.versions for p in (vr.get('param_map') or {}).values()
+    }
+    other_occs = {
+        tok for ch in store.chats
+        for tok in ([ch.target.get('occ')] + [t for vr in ch.versions for t in (vr.get('occurrences') or ())])
+        if tok
+    }
+    try:
+        res = dsl.import_design(design, target_entity=ent, other_fusion_params=other_params, other_occ_tokens=other_occs)
+    except Exception as e:
+        return {'ok': False, 'error': str(e)}
+
+    c = store.new_chat() if new_chat else store.ensure_active()
+    if c.turns:
+        c = store.new_chat()
+    c.title = chat.make_title(res.get('title') or res['dsl'].get('name') or 'Imported part')
+    c.target['mode'] = res['placement']['mode']
+    c.target['occ'] = res.get('occ_token')
+    c.add_user_turn(f'Import “{res["title"]}” from Fusion 360')
+    t = c.add_assistant_turn('import', status='done', version=1)
+    v = c.add_version(
+        res['dsl'], 'import', group_name=c.group_name(1), param_map=res['param_map'],
+        feature_count=res['feature_count'], placement=res['placement'], occurrences=res['occurrences'],
+    )
+    if res.get('synced_tokens'):
+        v['synced_tokens'] = list(res['synced_tokens'])
+    c.note_manual_design(res['dsl'])
+    _save_store()
+    _emit_state()
+    if _bom_target.get('chat_id') in (None, c.id):
+        _refresh_bom()
+    return {**res, 'chat_id': c.id, 'version': v['n']}
+
+
 def _handle_service_op(op, payload, slot):
     """Main thread: execute a service host operation. Return (result, defer_slot_signal)."""
     design, store = _active_design(), _store()
@@ -687,6 +785,24 @@ def _handle_service_op(op, payload, slot):
         if not design or not store:
             return {'error': 'No Fusion 360 design is open.'}, False
         return _bom_payload(), False
+    if op == 'sync_dsl':
+        return _sync_active_version(design, store), False
+    if op == 'import_dsl':
+        target_ent = None
+        comp_name = str(payload.get('component') or '').strip()
+        if comp_name and design:
+            root = getattr(design, 'rootComponent', None)
+            if root is not None:
+                if getattr(root, 'name', '') == comp_name:
+                    target_ent = root
+                else:
+                    occs = getattr(root, 'allOccurrences', None) or getattr(root, 'occurrences', None)
+                    for i in range(getattr(occs, 'count', 0)):
+                        o = occs.item(i)
+                        if getattr(o, 'name', '') == comp_name or getattr(getattr(o, 'component', None), 'name', '') == comp_name:
+                            target_ent = o
+                            break
+        return _import_into_chat(design, store, target_entity=target_ent, new_chat=bool(payload.get('new_chat', False))), False
     if op == 'build_dsl':
         if _busy():
             return {'ok': False, 'error': 'VibeShaper is currently busy with another build.'}, False
@@ -732,6 +848,9 @@ def _service_host():
         get_current_dsl=lambda: _service_main_call('get_current_dsl'),
         set_parameter=lambda name, expr: _service_main_call('set_parameter', {'name': name, 'expression': expr}),
         get_bom=lambda: _service_main_call('get_bom'),
+        sync_dsl=lambda: _service_main_call('sync_dsl'),
+        import_dsl=lambda component=None, new_chat=False: _service_main_call(
+            'import_dsl', {'component': component, 'new_chat': bool(new_chat)}),
         log=_log,
     )
 
@@ -876,7 +995,7 @@ def _prepare_build(c, t, confirmed=False):
         design = _design()
         prev = _live_version(c, design)
         if prev and not confirmed:
-            n_after = dsl.user_features_after(design, prev['group_name'])
+            n_after = dsl.user_features_after(design, prev['group_name'], prev.get('synced_tokens', ()))
             if n_after:
                 t['status'] = 'confirm'
                 t['confirm'] = {'count': n_after}
@@ -951,7 +1070,7 @@ class _BuildExecute(adsk.core.CommandEventHandler):
             if _job.get('replace') and prev:
                 progress(0, 1, f'Removing v{prev["n"]}')
                 removed = dsl.delete_version(design, prev['group_name'], list(prev.get('param_map', {}).values()),
-                                             prev.get('occurrences', []))
+                                             prev.get('occurrences', []), prev.get('synced_tokens', ()))
                 if removed:
                     replaced = prev['n']
                 if removed == 'suppressed':
@@ -1224,6 +1343,24 @@ def _act_review(_data):
     c.add_user_turn('Review the current design views and fix any visual or geometric issues.')
     t = c.add_assistant_turn('model', review=True)
     _start_model_turn(c, t, REVIEW_PROMPT, review=True)
+
+
+def _act_sync(_data):
+    if _busy():
+        return
+    res = _sync_active_version(_active_design(), _store())
+    if not res.get('ok'):
+        return _toast(res.get('error') or 'Could not sync manual changes')
+    _toast(res.get('summary') or 'Synced manual changes')
+
+
+def _act_import_design(_data):
+    if _busy():
+        return
+    res = _import_into_chat(_active_design(), _store(), target_entity=None, new_chat=False)
+    if not res.get('ok'):
+        return _toast(res.get('error') or 'Could not import from Fusion 360')
+    _toast(res.get('summary') or 'Imported into VibeShaper')
 
 
 def _act_stop(_data):
@@ -1603,7 +1740,8 @@ def _act_set_target(data):
 
 ACTIONS = {
     'set_target': _act_set_target,
-    'ready': _act_ready, 'send': _act_send, 'retry': _act_retry, 'review': _act_review, 'stop': _act_stop,
+    'ready': _act_ready, 'send': _act_send, 'retry': _act_retry, 'review': _act_review,
+    'sync': _act_sync, 'import_design': _act_import_design, 'stop': _act_stop,
     'confirm_replace': _act_confirm_replace, 'apply_json': _act_apply_json, 'save_json': _act_save_json,
     'restore_version': _act_restore_version, 'set_param': _act_set_param,
     'validate_json': _act_validate_json, 'new_chat': _act_new_chat, 'switch_chat': _act_switch_chat,
@@ -1722,6 +1860,80 @@ class _InsertExecute(adsk.core.CommandEventHandler):
             ui.messageBox(f'Could not insert VibeShaper design:\n{e}')
 
 
+class _ContextImportCreated(adsk.core.CommandCreatedEventHandler):
+    def notify(self, args):
+        _keep(_ContextImportExecute(), args.command.execute)
+
+
+class _ContextImportExecute(adsk.core.CommandEventHandler):
+    def notify(self, args):
+        try:
+            if _busy():
+                return _toast('Wait for the current build, or stop it first')
+            design, store = _active_design(), _store()
+            if not design or not store:
+                return
+            _show_palette()
+            cid = _context_target.get('chat_id')
+            ent = _context_target.get('entity')
+            _context_target.update(entity=None, chat_id=None)
+            if cid and store.get(cid):
+                store.switch(cid)
+                res = _sync_active_version(design, store)
+                _save_store()
+                _emit_state()
+                _toast(res.get('summary') if res.get('ok') else (res.get('error') or 'Opened in VibeShaper'))
+                return
+            res = _import_into_chat(design, store, target_entity=ent, new_chat=True)
+            _toast(res.get('summary') if res.get('ok') else (res.get('error') or 'Could not import component'))
+        except Exception:
+            _log('VibeShaper: context import failed\n' + traceback.format_exc())
+
+
+class _MarkingMenuDisplaying(adsk.core.MarkingMenuEventHandler):
+    """Add 'Import into VibeShaper' / 'Sync to VibeShaper' when right-clicking a component or body."""
+    def notify(self, args):
+        try:
+            design, store = _active_design(), _store()
+            if not design:
+                return
+            sels = getattr(args, 'selectedEntities', None)
+            items = [sels.item(i) for i in range(sels.count)] if hasattr(sels, 'count') else list(sels or ())
+            if not items:
+                return
+            ent = items[0]
+            try:
+                from . import sync as _sync_mod
+            except ImportError:
+                import sync as _sync_mod
+            target_comp, target_occ = _sync_mod._resolve_import_target(design, ent)
+            if target_comp is None:
+                return
+            occ_tok = getattr(target_occ, 'entityToken', None) if target_occ is not None else None
+            owner_chat = _chat_for_occ_token(store, occ_tok) if occ_tok else None
+            _context_target.update(entity=ent, chat_id=owner_chat.id if owner_chat else None)
+
+            ui = _app().userInterface
+            cmd_def = ui.commandDefinitions.itemById(CONTEXT_IMPORT_ID)
+            if not cmd_def:
+                return
+            label = getattr(target_comp, 'name', '') or 'Component'
+            try:
+                cmd_def.name = (
+                    f'Sync “{owner_chat.title}” to VibeShaper'
+                    if owner_chat is not None
+                    else f'Import “{label}” into VibeShaper'
+                )
+            except Exception:
+                pass
+            menu = getattr(args, 'linearMarkingMenu', None)
+            ctrls = getattr(menu, 'controls', None)
+            if ctrls is not None and not ctrls.itemById(CONTEXT_IMPORT_ID):
+                ctrls.addCommand(cmd_def)
+        except Exception:
+            pass
+
+
 def run(context):
     app = _app()
     ui = app.userInterface
@@ -1751,6 +1963,13 @@ def run(context):
         _keep(_InsertCreated(), insert_def.commandCreated)
         build_def = defs.itemById(BUILD_ID) or defs.addButtonDefinition(BUILD_ID, 'VibeShaper Build', '')
         _keep(_BuildCreated(), build_def.commandCreated)
+        ctx_def = defs.itemById(CONTEXT_IMPORT_ID) or defs.addButtonDefinition(
+            CONTEXT_IMPORT_ID, 'Import into VibeShaper',
+            'Import this component or timeline into VibeShaper as a parametric JSON DSL',
+            str(HERE / 'resources' / 'panel'))
+        _keep(_ContextImportCreated(), ctx_def.commandCreated)
+        if hasattr(ui, 'markingMenuDisplaying'):
+            _keep(_MarkingMenuDisplaying(), ui.markingMenuDisplaying)
 
         for eid in (EVENT_ID, PROGRESS_EVENT_ID, MODELS_EVENT_ID, SAVE_EVENT_ID, TOOL_EVENT_ID):
             app.unregisterCustomEvent(eid)
@@ -1797,7 +2016,7 @@ def stop(context):
         if insert_ctrl:
             insert_ctrl.deleteMe()
         defs = ui.commandDefinitions
-        for cid in (CMD_ID, INSERT_ID, BUILD_ID):
+        for cid in (CMD_ID, INSERT_ID, CONTEXT_IMPORT_ID, BUILD_ID):
             d = defs.itemById(cid)
             if d:
                 d.deleteMe()
