@@ -4,6 +4,23 @@ All notable changes to VibeShaper (called PromptCAD up to 0.2.0). The format fol
 
 ## [Unreleased]
 
+## [0.12.0]
+
+### Added
+- **4-tier Open/Closed incremental delta builder (`dsl.apply_delta`).** Updating an existing design now diffs against its recorded build manifest instead of replacing the entire model from scratch: Tier 1 updates parameters/finishes in-place with 0 geometry rebuilds; Tier 2 diffs assemblies per-component (leaving untouched components and joints intact); Tier 3 keeps unchanged timeline prefixes, applies in-place scalar edits via each feature plugin's `update_step()`, and uses timeline marker rollback to rebuild only modified suffixes in place while preserving timeline groups and restoring joint poses via `BaseJoint.apply_motion()`; Tier 4 falls back cleanly to a full rebuild on unsafe states (with `force_rebuild: true` available via MCP).
+- **Modular multi-file `"include"` sub-components (`dsl.resolve_includes`, `dsl.load`).** Assemblies can now include external `.json` sub-component files recursively using paths relative to each JSON file's own location, with automatic `<id>_` parameter namespacing, parent parameter overrides, BOM traversal, MCP `path`/`base_dir` arguments on `validate_dsl`/`build_dsl`, and an **Open JSON file…** button in the chat panel.
+- **Nested sub-assemblies, grounded instances, and pluggable motion joints (`joints/`).** Added recursive nested `components` sub-assemblies with slash-delimited instance paths (`"sub/child"`), `"grounded": true` on instances, and an auto-discovered `joints/` plugin registry supporting all 8 Fusion assembly joint types (`rigid`, `rigid_group`, `revolute`, `slider`, `cylindrical`, `pin_slot`, `planar`, `ball`) with limits, motion values, and full reverse sync/import.
+- **Physical materials & visual color overrides (`materials.py`, `features/appearance.py`).** Added `"material"` and `"color"` support across top-level designs, components, instances, and standalone `appearance` timeline steps (hex, named colors with finish modifiers like `"matte black"` / `"anodized blue"`, RGB/RGBA arrays, and Fusion library names).
+- **Non-equal chamfer distances (`features/chamfer.py`).** `chamfer` now supports two-distance (`distance2` / `flip`) and distance-and-angle (`angle`) chamfer modes in addition to equal-distance chamfers.
+- **Viewport auto-fit, arbitrary angle rotations, and CT-like section views (`tools/view.py`).** `capture_viewport` now automatically zoom-fits every view, supports fixed-angle rotations (`rotate`), and supports multi-slice cutaway section views (`sections` with `axis`, `offset`, `offsets`, or `slices`).
+- **MCP document/chat pinning & live progress dialog.** Added `list_documents` and `activate_document` MCP tools, `document_id` / `chat_id` targeting on write tools to prevent accidentally overwriting another open Fusion tab, and a native Fusion progress dialog during MCP builds and inspect operations.
+
+### Changed
+- **Strict Open/Closed plugin architecture for `sync.py` & `joints/`.** Moved per-feature reverse sync and import extraction onto `BaseFeature.sync_step` / `extract_step` across all `features/*.py` plugins and joint handling into `joints/*.py`, removing hardcoded feature/joint switches from `dsl.py` and `sync.py` and adding automated core-neutrality guard tests in `test_dsl.py`.
+
+### Fixed
+- **Hot-reload and thread/loft reliability.** Fixed plugin hot-reload to include `materials`, `features`, `joints`, `shapes`, and `dsl` on every build; hardened `thread` pitch/size matching and clearance offsets; fixed relative `"include"` resolution in **Insert → Insert VibeShaper Design…** and invalid spaces in disambiguated Fusion user parameter names; fixed nested leaf timeline scoping and symbolic joint limit preservation in `sync_dsl`.
+
 ## [0.11.0]
 
 ### Added
@@ -129,7 +146,8 @@ First public version.
 - **Pluggable tools**: toolkits are plugins in `tools/`, like providers.
 - Settings and logs are kept in the user's own folder (`%APPDATA%\PromptCAD`, `~/Library/Application Support/PromptCAD`), outside the add-in.
 
-[Unreleased]: https://github.com/slim-gears/vibeshaper/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/slim-gears/vibeshaper/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/slim-gears/vibeshaper/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/slim-gears/vibeshaper/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/slim-gears/vibeshaper/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/slim-gears/vibeshaper/compare/v0.8.0...v0.9.0

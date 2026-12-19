@@ -1,7 +1,7 @@
 {
   "name": "vibeshaper",
   "displayName": "VibeShaper Fusion 360",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Connect to Autodesk Fusion 360 via the VibeShaper MCP server and DSL skill: inspect 3D designs, capture viewport screenshots, and build parametric CAD parts and assemblies.",
   "logo": "AddInIcon.svg",
   "author": {
