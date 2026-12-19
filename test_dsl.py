@@ -112,7 +112,8 @@ bad = [
     ({'timeline': [{'op': 'coil'}]}, 'missing diameter'),
     ({'timeline': [{'op': 'coil', 'diameter': '20 mm'}]}, 'missing section_size'),
     ({'timeline': [{'op': 'coil', 'diameter': '20 mm', 'section_size': '2 mm', 'axis': 'w'}]}, 'axis must be one of'),
-    ({'parameters': {'hole_dia': 'sleeve_dia + 1 mm', 'sleeve_dia': '28 mm'}, 'timeline': []}, "uses 'sleeve_dia', which is defined later"),
+    ({'parameters': {'a': 'b + 1 mm', 'b': 'a + 1 mm'}, 'timeline': []}, 'circular dependency'),
+    ({'parameters': {'x': 'x + 1 mm'}, 'timeline': []}, 'depends on itself'),
 ]
 for d, msg in bad:
     try:
@@ -3188,9 +3189,61 @@ class _Harness:
             def execute(self):
                 h.run_build()
 
+        class _ProgressDialog(Stub):
+            def __init__(self):
+                self._message = ''
+                self._value = 0
+                self._max = 0
+                self.isBackgroundTranslucent = False
+                self.isCancelButtonShown = False
+                self.cancelButtonText = 'Cancel'
+                self.wasCancelled = False
+
+            def show(self, title, message, lo, hi, delay=0):
+                self._message = message
+                self._value = lo
+                self._max = hi
+                h.progress_dialog.append(('show', title, message, lo, hi, delay))
+
+            @property
+            def maximumValue(self):
+                return self._max
+
+            @maximumValue.setter
+            def maximumValue(self, val):
+                self._max = val
+                h.progress_dialog.append(('max', val))
+
+            @property
+            def message(self):
+                return self._message
+
+            @message.setter
+            def message(self, val):
+                self._message = val
+                h.progress_dialog.append(('msg', val))
+
+            @property
+            def progressValue(self):
+                return self._value
+
+            @progressValue.setter
+            def progressValue(self, val):
+                self._value = val
+                h.progress_dialog.append(('val', val))
+                if h.cancel_on_step is not None and val >= h.cancel_on_step:
+                    self.wasCancelled = True
+
+            def hide(self):
+                h.progress_dialog.append(('hide',))
+
+        h.progress_dialog = []
+        h.cancel_on_step = None
+
         class UI(Stub):
             palettes = SimpleNamespace(itemById=_pal_item, add=_pal_add)
             progressBar = SimpleNamespace(showBusy=lambda *a: h.progress_bar.append(a), hide=lambda: None)
+            createProgressDialog = staticmethod(lambda: _ProgressDialog())
             commandDefinitions = SimpleNamespace(itemById=lambda cid: CmdDef(cid))
             createFileDialog = staticmethod(_file_dialog)
 
@@ -3726,7 +3779,7 @@ import features.entities as _ent_reg
 
 _all_feats = _feat_reg.get_all_features()
 _feat_ops = [f.op for f in _all_feats]
-assert len(_feat_ops) == 15
+assert len(_feat_ops) == 16
 assert [(f.order, f.op) for f in _all_feats] == sorted((f.order, f.op) for f in _all_feats)
 
 _all_ents = _ent_reg.get_all_entities()
@@ -4679,7 +4732,7 @@ def _call_on_bg(fn):
 _cur_res = _call_on_bg(_svc_host.get_current_dsl)
 assert _cur_res['version'] == 1 and _cur_res['dsl']['parameters']['stop_w'] == '40 mm'
 _prm_res = _call_on_bg(lambda: _svc_host.set_parameter('stop_w', '55 mm'))
-assert _prm_res == {'ok': True, 'name': 'stop_w', 'expression': '55 mm', 'version': 1}
+assert _prm_res['ok'] is True and _prm_res['name'] == 'stop_w' and _prm_res['expression'] == '55 mm' and _prm_res['version'] == 1 and _prm_res.get('chat_id')
 assert H.design.userParameters.d['stop_w'].expression == '55 mm'
 _bom_res = _call_on_bg(_svc_host.get_bom)
 assert 'rows' in _bom_res
@@ -5092,5 +5145,2811 @@ _sof_res = dsl.sync_version(_sof_design, _sof_ver)
 assert _sof_res['changed'] is True and _sof_res['edited_steps'] == 1 and _sof_res['added_steps'] == 1
 assert _sof_ver['dsl']['timeline'][0]['clearance'] == '0.22 mm'
 assert _sof_ver['dsl']['timeline'][1] == {'op': 'offset_face', 'faces': 'top', 'distance': '-0.25 mm'}
+
+# 27. Materials & colors on single-part designs, components, instances, and per-body 'appearance' steps
+import materials as mat_mod
+
+assert mat_mod.parse_color('#f60')[:4] == (255, 102, 0, 255)
+assert mat_mod.parse_color('#ff660080')[:4] == (255, 102, 0, 128)
+assert mat_mod.parse_color([10, 20, 30])[:4] == (10, 20, 30, 255)
+assert mat_mod.parse_color('orange')[:4] == (232, 112, 28, 255)
+assert mat_mod.parse_color('matte black') == (32, 34, 38, 255, 0.72, None)
+assert mat_mod.parse_color('anodized blue') == (42, 110, 212, 255, None, True)
+assert mat_mod.parse_color('clear')[3] < 255
+assert mat_mod.parse_color('Paint - Enamel Glossy (Red)') is None
+
+_mat_dsl = {
+    'name': 'styled_part',
+    'material': 'PETG',
+    'color': '#ff6600',
+    'parameters': {'w': '40 mm'},
+    'timeline': [
+        {'op': 'sketch', 'id': 's1', 'plane': 'xy',
+         'entities': [{'type': 'center_rectangle', 'center': [0, 0], 'width': 'w', 'height': 'w'}]},
+        {'op': 'extrude', 'id': 'b1', 'sketch': 's1', 'distance': '10 mm', 'mode': 'new_body'},
+        {'op': 'appearance', 'target': 'b1', 'material': 'Brass', 'color': 'gold', 'roughness': 0.2},
+    ],
+}
+dsl.validate(_mat_dsl)
+import bom as _bom_mod
+assert _bom_mod.collect(_mat_dsl)[0]['Note'] == 'PETG'
+
+_mat_asm = {
+    'parameters': {'w': '20 mm'},
+    'timeline': [],
+    'components': [
+        {'id': 'shaft', 'name': 'Shaft', 'material': 'Brass', 'timeline': [
+            {'op': 'sketch', 'id': 's1', 'plane': 'xy', 'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': 'w'}]},
+            {'op': 'extrude', 'sketch': 's1', 'distance': 'w', 'mode': 'new_body'},
+        ]},
+        {'id': 'cap', 'name': 'Cap', 'material': 'PETG', 'color': 'matte black', 'timeline': [
+            {'op': 'sketch', 'id': 's1', 'plane': 'xy', 'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': 'w'}]},
+            {'op': 'extrude', 'sketch': 's1', 'distance': '5 mm', 'mode': 'new_body'},
+        ]},
+    ],
+    'instances': [
+        {'component': 'shaft', 'position': [0, 0, 0]},
+        {'component': 'cap', 'id': 'cap_red', 'color': '#cc2222', 'position': [0, 0, 'w']},
+    ],
+}
+dsl.validate(_mat_asm)
+
+for _bad_mat_d, _msg in [
+    ({**_mat_dsl, 'material': '   '}, 'material must be'),
+    ({**_mat_dsl, 'color': '#12345'}, 'hex color'),
+    ({**_mat_dsl, 'color': [300, 0, 0]}, '0..255'),
+    ({'parameters': {'w': '10 mm'}, 'timeline': [
+        {'op': 'sketch', 'id': 's1', 'plane': 'xy', 'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': 'w'}]},
+        {'op': 'extrude', 'sketch': 's1', 'distance': 'w', 'mode': 'new_body'},
+        {'op': 'appearance', 'roughness': 0.5},
+    ]}, 'at least one of material or color'),
+]:
+    try:
+        dsl.validate(_bad_mat_d)
+        raise AssertionError(f'expected ValueError ({_msg})')
+    except ValueError as _ve:
+        assert _msg in str(_ve), f'expected {_msg!r} in {_ve!r}'
+
+
+# Mock Fusion material libraries + design.appearances.add + per-body appearance step + sync
+class _FakeMatColl(list):
+    count = property(lambda self: len(self))
+    def item(self, i): return self[i]
+    def itemByName(self, n): return next((x for x in self if x.name == n), None)
+
+
+class _FakeAppearances(_FakeMatColl):
+    def add(self, name, surface_type=0):
+        ap = _NS(name=name, surfaceType=surface_type, color=None, roughness=None)
+        self.append(ap)
+        return ap
+
+
+_lib_brass = _NS(name='Brass')
+_lib_al = _NS(name='Aluminum 6061')
+_lib_pet = _NS(name='PET Plastic')
+_lib_enamel = _NS(name='Paint - Enamel Glossy (Red)', color=_NS(red=204, green=32, blue=32, opacity=255))
+_fake_mat_lib = _NS(
+    name='Fusion Material Library',
+    materials=_FakeMatColl([_lib_brass, _lib_al, _lib_pet]),
+    appearances=_FakeMatColl([_lib_enamel]),
+)
+_fake_mat_app = _NS(materialLibraries=_FakeMatColl([_fake_mat_lib]))
+_fake_mat_design = _NS(materials=_FakeMatColl([]), appearances=_FakeAppearances([]), _app=_fake_mat_app)
+
+_saved_color = getattr(sys.modules['adsk.core'], 'Color', None)
+_saved_ast = getattr(sys.modules['adsk.core'], 'AppearanceSurfaceTypes', None)
+sys.modules['adsk.core'].Color = SimpleNamespace(create=lambda r, g, b, a: _NS(red=r, green=g, blue=b, opacity=a))
+sys.modules['adsk.core'].AppearanceSurfaceTypes = SimpleNamespace(
+    OpaqueAppearanceSurface=0, MetallicAppearanceSurface=1, TransparentAppearanceSurface=2,
+)
+try:
+    assert mat_mod.find_material(_fake_mat_design, 'brass', app=_fake_mat_app) is _lib_brass
+    assert mat_mod.find_material(_fake_mat_design, 'aluminium', app=_fake_mat_app) is _lib_al
+    assert mat_mod.find_material(_fake_mat_design, 'PETG', app=_fake_mat_app) is _lib_pet
+
+    _fb1 = _NS(name='Body1', material=None, appearance=None, appearanceSourceType=0)
+    _fcomp1 = _NS(name='Part1', material=None, bRepBodies=_Coll([_fb1]))
+    _res_fin = mat_mod.apply_finish(_fake_mat_design, comp=_fcomp1, material='PETG', color='#ff6600', app=_fake_mat_app)
+    assert _res_fin['material'] == 'PET Plastic' and _fcomp1.material is _lib_pet and _fb1.material is _lib_pet
+    assert _fb1.appearance is not None and _fb1.appearance.color.red == 255 and _fb1.appearance.color.green == 102
+    assert len(_fake_mat_design.appearances) == 1
+
+    # Re-applying the same color reuses the existing appearance instead of duplicating it
+    _focc1 = _NS(name='Part1:1', appearance=None)
+    mat_mod.apply_finish(_fake_mat_design, bodies=[], occurrence=_focc1, color='#ff6600', material=None, app=_fake_mat_app)
+    assert _focc1.appearance is not None
+
+    # Appearance library name lookup works when color isn't hex/RGB/named
+    _fb2 = _NS(name='Body2', material=None, appearance=None)
+    mat_mod.apply_finish(_fake_mat_design, bodies=[_fb2], color='Paint - Enamel Glossy (Red)', app=_fake_mat_app)
+    assert _fb2.appearance is _lib_enamel
+
+    # Metallic color on aluminum creates a metallic surface appearance
+    _fb3 = _NS(name='Body3', material=None, appearance=None)
+    mat_mod.apply_finish(_fake_mat_design, bodies=[_fb3], material='Aluminum', color='blue', app=_fake_mat_app)
+    assert _fb3.material is _lib_al and _fb3.appearance.surfaceType == 1
+
+    # Per-body 'appearance' feature plugin execution
+    _fb4 = _NS(name='Body4', material=None, appearance=None)
+    _ap_ctx = _feat_reg.BuildContext(
+        root=_NS(bRepBodies=_Coll([_fb4]), parentDesign=_fake_mat_design), index=2, params={}, um=None,
+        sketches={}, features={}, last_feature=None, base_planes={}, axes_map={}, ops={}, world={},
+        ex=str, cm=float, angle_ex=str, eval_count=float, design=_fake_mat_design,
+    )
+    _feat_reg.get_feature('appearance').execute(
+        {'op': 'appearance', 'material': 'Brass', 'color': 'gold', 'roughness': 0.2}, _ap_ctx,
+    )
+    assert _fb4.material is _lib_brass and _fb4.appearance.color.red == 212 and _fb4.appearance.roughness == 0.2
+
+    # Sync reads back material & color changes (ignoring alias matches like PETG -> PET Plastic)
+    _fb1.appearanceSourceType = 2
+    assert mat_mod.format_appearance_color(_fb1.appearance) == '#ff6600'
+    _sync_target = {'material': 'PETG', 'color': '#ff6600'}
+    assert sync_mod._sync_finish(_sync_target, _fcomp1) is False  # alias PETG == PET Plastic, same color -> no-op
+    _fcomp1.material = _lib_brass
+    _fb1.appearance.color = _NS(red=0, green=128, blue=255, opacity=255)
+    assert sync_mod._sync_finish(_sync_target, _fcomp1) is True
+    assert _sync_target == {'material': 'Brass', 'color': '#0080ff'}
+finally:
+    if _saved_color is not None:
+        sys.modules['adsk.core'].Color = _saved_color
+    if _saved_ast is not None:
+        sys.modules['adsk.core'].AppearanceSurfaceTypes = _saved_ast
+
+# ---------------------------------------------------------------------------
+# 28. Thread types (BSP/UNC/Trapezoidal), parameter toposort, collapsed timeline groups,
+#     loft/sweep guide sketch hiding, and component name sync
+# ---------------------------------------------------------------------------
+
+# 28a. Parameter topological sorting (e.g. alphabetically sorted MCP payloads)
+_alpha_params = {
+    'barb_crest_dia': 'hose_id + 1.5 mm',
+    'barb_root_dia': 'hose_id - 0.5 mm',
+    'hose_id': '12 mm',
+    'z_top': 'z_mid + 10 mm',
+    'z_mid': 'hose_id * 2',
+}
+_ordered_p = dsl.order_parameters(_alpha_params)
+assert list(_ordered_p) == ['hose_id', 'barb_crest_dia', 'barb_root_dia', 'z_mid', 'z_top'], list(_ordered_p)
+validate({
+    'name': 'alpha_sorted_mcp_design',
+    'parameters': _alpha_params,
+    'timeline': [
+        {'op': 'sketch', 'id': 's1', 'plane': 'xy',
+         'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': 'barb_crest_dia'}]},
+        {'op': 'extrude', 'id': 'e1', 'sketch': 's1', 'distance': 'z_top', 'mode': 'new_body'},
+    ],
+})
+# Already valid order stays untouched
+assert list(dsl.order_parameters({'w': '40 mm', 'h': '20 mm', 'd': 'w + h'})) == ['w', 'h', 'd']
+
+# 28b. Thread feature: thread_type schema, validation, and pipe/imperial/metric resolution
+import features
+from features import thread as _th_mod2
+_th_feat_cls = features.get_feature('thread')
+assert 'thread_type' in _th_feat_cls.schema
+validate({
+    'name': 'bsp_adapter',
+    'parameters': {'od': '20.955 mm', 'len': '15 mm'},
+    'timeline': [
+        {'op': 'sketch', 'id': 's1', 'plane': 'xy',
+         'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': 'od'}]},
+        {'op': 'extrude', 'id': 'boss', 'sketch': 's1', 'distance': 'len', 'mode': 'new_body'},
+        {'op': 'thread', 'id': 'th1', 'feature': 'boss', 'target': 'external',
+         'thread_type': 'BSP Pipe Threads', 'designation': 'G 1/2', 'thread_class': 'A', 'clearance': '0.15 mm'},
+    ],
+})
+for _bad_th, _emsg in [
+    ({'op': 'thread', 'thread_type': ''}, 'thread_type'),
+    ({'op': 'thread', 'designation': ''}, 'designation'),
+    ({'op': 'thread', 'thread_class': 123}, 'thread_class'),
+]:
+    try:
+        validate({'timeline': [_bad_th]})
+    except ValueError as _e:
+        assert _emsg in str(_e), (_emsg, str(_e))
+    else:
+        raise AssertionError(f'expected thread validation failure: {_emsg}')
+
+
+class _FakeTDQ:
+    defaultMetricThreadType = 'ISO Metric profile'
+    _TABLES = {
+        'ISO Metric profile': {
+            '6.0': ['M6x1', 'M6x0.75'],
+            '20.0': ['M20x2.5', 'M20x1.5'],
+        },
+        'BSP Pipe Threads': {
+            '1/4': ['G 1/4-19'],
+            '1/2': ['G 1/2-14'],
+            '3/4': ['G 3/4-14'],
+        },
+        'ISO Pipe Threads': {
+            '13.157': ['G13.157x1.337'],
+            '20.955': ['G20.955x1.814'],
+        },
+        'ANSI Unified Screw Threads': {
+            '0.25': ['1/4-20 UNC', '1/4-28 UNF'],
+            '0.5': ['1/2-13 UNC', '1/2-20 UNF'],
+        },
+        'ISO Metric Trapezoidal Threads': {
+            '10.0': ['TR10x2', 'TR10x3'],
+        },
+    }
+    _CLASSES = {
+        'ISO Metric profile': {True: ['6H'], False: ['6g']},
+        'BSP Pipe Threads': {True: ['A'], False: ['A', 'B']},
+        'ISO Pipe Threads': {True: ['A'], False: ['A', 'B']},
+        'ANSI Unified Screw Threads': {True: ['2B', '3B'], False: ['2A', '3A']},
+        'ISO Metric Trapezoidal Threads': {True: ['7H'], False: ['7e']},
+    }
+
+    @property
+    def allThreadTypes(self):
+        return tuple(self._TABLES.keys())
+
+    def allSizes(self, ttype):
+        return tuple(self._TABLES.get(ttype, {}).keys())
+
+    def allDesignations(self, ttype, size):
+        return tuple(self._TABLES.get(ttype, {}).get(size, ()))
+
+    def allClasses(self, is_int, ttype, desig):
+        return tuple(self._CLASSES.get(ttype, {}).get(is_int, ()))
+
+    def recommendThreadData(self, dia_cm, is_int, ttype):
+        if ttype == 'BSP Pipe Threads' and abs(dia_cm - 2.0955) < 0.2:
+            return (True, 'G 1/2-14', 'A')
+        if ttype == 'ISO Metric profile' and abs(dia_cm - 2.0) < 0.2:
+            return (True, 'M20x2.5', '6H' if is_int else '6g')
+        return (False, '', '')
+
+
+_tdq = _FakeTDQ()
+# Auto-detect BSP Pipe Threads from "G 1/2", "G1/2", "1/2 BSP", "G 1/2-14"
+for _g in ('G 1/2', 'G1/2', '1/2 BSP', '1/2" BSPP', 'G 1/2-14'):
+    _rt, _rd, _ = _th_mod2._resolve_thread_spec(_tdq, None, _g, 2.0955, False, 'ISO Metric profile')
+    assert (_rt, _rd) == ('BSP Pipe Threads', 'G 1/2-14'), (_g, _rt, _rd)
+assert _th_mod2._resolve_thread_class(_tdq, False, 'BSP Pipe Threads', 'G 1/2-14', None) == 'A'
+assert _th_mod2._resolve_thread_class(_tdq, False, 'BSP Pipe Threads', 'G 1/2-14', 'b') == 'B'
+
+# Explicit thread_type = "ISO Pipe Threads" with "G 1/2" resolves to G20.955x1.814
+assert _th_mod2._resolve_thread_spec(_tdq, 'ISO Pipe Threads', 'G 1/2', 2.0955, False, 'ISO Metric profile')[:2] == (
+    'ISO Pipe Threads', 'G20.955x1.814'
+)
+# Alias thread_type = "BSP" with omitted designation recommends G 1/2-14 from diameter
+assert _th_mod2._resolve_thread_spec(_tdq, 'BSP', '', 2.0955, False, 'ISO Metric profile') == (
+    'BSP Pipe Threads', 'G 1/2-14', 'A'
+)
+# ANSI Unified, Trapezoidal, and pitch-omitted Metric
+assert _th_mod2._resolve_thread_spec(_tdq, None, '1/4-20 UNC', 0.635, False, 'ISO Metric profile')[:2] == (
+    'ANSI Unified Screw Threads', '1/4-20 UNC'
+)
+assert _th_mod2._resolve_thread_spec(_tdq, None, '1/4-20', 0.635, False, 'ISO Metric profile')[:2] == (
+    'ANSI Unified Screw Threads', '1/4-20 UNC'
+)
+assert _th_mod2._resolve_thread_spec(_tdq, None, 'Tr10x2', 1.0, False, 'ISO Metric profile')[:2] == (
+    'ISO Metric Trapezoidal Threads', 'TR10x2'
+)
+assert _th_mod2._resolve_thread_spec(_tdq, None, 'M6', 0.6, False, 'ISO Metric profile')[:2] == (
+    'ISO Metric profile', 'M6x1'
+)
+# Nominal diameter inference works across standards
+assert abs(_th_mod2._nominal_dia_cm_from_desig('G 1/2') - 2.0955) < 1e-4
+assert abs(_th_mod2._nominal_dia_cm_from_desig('1/4-20 UNC') - 0.635) < 1e-4
+assert abs(_th_mod2._nominal_dia_cm_from_desig('TR10x2') - 1.0) < 1e-4
+# Unknown designation (e.g. tapered NPT not in Fusion tables) raises helpful error
+try:
+    _th_mod2._resolve_thread_spec(_tdq, None, '1/2 NPT', 2.13, False, 'ISO Metric profile')
+except ValueError as _e:
+    assert 'not found' in str(_e) and 'BSP Pipe Threads' in str(_e), str(_e)
+else:
+    raise AssertionError('expected error for missing NPT table')
+
+# Sync & import preserve non-metric thread_type + thread_class
+_bsp_th_ent = _mk_ent('tok-bsp-th', 'adsk::fusion::ThreadFeature', name='Thread1', isModeled=True,
+                      threadInfo=_NS(threadType='BSP Pipe Threads', threadDesignation='G 1/2-14',
+                                     threadClass='A', isInternal=False))
+_bsp_tl_it = _NS(isGroup=False, isSuppressed=False, isRolledBack=False, entity=_bsp_th_ent, index=0, parentGroup=None)
+_bsp_grp = _NS(name='VibeShaper — bsp v1', count=1, item=lambda i: _bsp_tl_it)
+_bsp_design = _NS(
+    userParameters=_Coll([]),
+    allParameters=_Coll([]),
+    rootComponent=_NS(name='Root', entityToken='tok-root', bRepBodies=_Coll([]), sketches=_Coll([]), occurrences=_Coll([])),
+    timeline=_NS(count=1, item=lambda i: _bsp_tl_it, timelineGroups=_NS(count=1, item=lambda i: _bsp_grp)),
+)
+_bsp_ver = {
+    'n': 1, 'group_name': 'VibeShaper — bsp v1', 'param_map': {},
+    'dsl': {'name': 'bsp', 'parameters': {}, 'timeline': [
+        {'op': 'thread', 'id': 'th1', 'target': 'external', 'designation': 'M20x2.5'},
+    ]},
+}
+_bsp_sres = dsl.sync_version(_bsp_design, _bsp_ver)
+assert _bsp_sres['changed'] and _bsp_ver['dsl']['timeline'][0]['thread_type'] == 'BSP Pipe Threads'
+assert _bsp_ver['dsl']['timeline'][0]['designation'] == 'G 1/2-14'
+
+# 28c. Collapsed & expanded TimelineGroup expansion in tools/design.py
+_tg_reg = {}
+_tg_root = _Ent(_tg_reg, 'tok-tg-root', 'adsk::fusion::Component', name='Assy',
+                bRepBodies=_Coll([]), sketches=_Coll([]), constructionPlanes=_Coll([]), occurrences=_Coll([]), allOccurrences=_Coll([]))
+_tg_comp = _Ent(_tg_reg, 'tok-tg-comp', 'adsk::fusion::Component', name='Adapter',
+                bRepBodies=_Coll([]), sketches=_Coll([]), constructionPlanes=_Coll([]), occurrences=_Coll([]))
+_tg_occ = _Ent(_tg_reg, 'tok-tg-occ', 'adsk::fusion::Occurrence', name='Adapter:1',
+               component=_tg_comp, isVisible=True, childOccurrences=_Coll([]), transform=_NS(translation=_P(0, 0, 0)))
+_tg_root.occurrences = _Coll([_tg_occ])
+_tg_root.allOccurrences = _Coll([_tg_occ])
+_tg_sk = _Ent(_tg_reg, 'tok-tg-sk', 'adsk::fusion::Sketch', name='Sketch1', parentComponent=_tg_comp,
+              isVisible=True, profiles=_Coll([]), sketchCurves=_Coll([]))
+_tg_ex = _Ent(_tg_reg, 'tok-tg-ex', 'adsk::fusion::ExtrudeFeature', name='Extrude1', parentComponent=_tg_comp)
+_tg_th = _Ent(_tg_reg, 'tok-tg-th', 'adsk::fusion::ThreadFeature', name='Thread1', parentComponent=_tg_comp)
+_tg_comp.sketches = _Coll([_tg_sk])
+_tg_c_sk = _NS(index=1, name='Sketch1', entity=_tg_sk, isGroup=False, healthState=0, parentGroup=None)
+_tg_c_ex = _NS(index=2, name='Extrude1', entity=_tg_ex, isGroup=False, healthState=0, parentGroup=None)
+_tg_c_th = _NS(index=3, name='Thread1', entity=_tg_th, isGroup=False, healthState=0, parentGroup=None)
+_tg_grp = _NS(index=1, name='VibeShaper — adapter v1', isGroup=True, entity=None,
+              count=3, item=lambda i, _cs=(_tg_c_sk, _tg_c_ex, _tg_c_th): _cs[i])
+_tg_o_it = _NS(index=0, name='Adapter:1', entity=_tg_occ, isGroup=False, healthState=0, parentGroup=None)
+# Collapsed group (only occurrence + group in timeline) AND expanded duplicate item check
+_tg_design = _NS(
+    rootComponent=_tg_root, designIntent=1, parentDocument=_NS(name='Doc'),
+    unitsManager=_NS(defaultLengthUnits='mm'), userParameters=_Coll([]), allParameters=_Coll([]),
+    timeline=_Coll([_tg_o_it, _tg_grp, _tg_c_th]),  # includes duplicate _tg_c_th to verify dedupe
+    findEntityByToken=lambda tok: _Coll([_tg_reg[tok]] if tok in _tg_reg else []),
+)
+_tg_ctx = dt.Context(_tg_design, dt.Refs())
+_tg_occ_id = dt.list_components(_tg_ctx, {})['items'][0]['id']
+assert dt.get_overview(_tg_ctx, {})['counts']['timeline'] == 4  # occ + 3 grouped features, deduped
+assert dt.get_component(_tg_ctx, {'id': _tg_occ_id})['timeline_features'] == 3
+_tg_tl_all = dt.get_timeline(_tg_ctx, {})['items']
+assert [x['name'] for x in _tg_tl_all] == ['Adapter:1', 'Sketch1', 'Extrude1', 'Thread1'], _tg_tl_all
+assert all(x.get('group') == 'VibeShaper — adapter v1' for x in _tg_tl_all[1:])
+_tg_tl_comp = dt.get_timeline(_tg_ctx, {'component': _tg_occ_id})['items']
+assert [x['name'] for x in _tg_tl_comp] == ['Sketch1', 'Extrude1', 'Thread1'], _tg_tl_comp
+_tg_find = dt.find(_tg_ctx, {'text': 'thread', 'kind': 'feature'})['items']
+assert len(_tg_find) == 1 and _tg_find[0]['name'] == 'Thread1' and _tg_find[0]['group'] == 'VibeShaper — adapter v1'
+
+# 28d. Loft rail/centerline & sweep path sketches are hidden after execution
+_sk_prof = _NS(profiles=_Coll([_NS()]), sketchCurves=_Coll([_NS()]), isLightBulbOn=True, isVisible=True)
+_sk_rail = _NS(profiles=_Coll([]), sketchCurves=_Coll([_NS()]), isLightBulbOn=True, isVisible=True)
+_sk_path = _NS(profiles=_Coll([]), sketchCurves=_Coll([_NS()]), isLightBulbOn=True, isVisible=True)
+_mock_loft_root = _NS(features=_NS(
+    createPath=lambda c, chain: _NS(),
+    loftFeatures=_NS(
+        createInput=lambda op: _NS(loftSections=_NS(add=lambda x: None),
+                                   centerLineOrRails=_NS(addRail=lambda x: None, addCenterLine=lambda x: None)),
+        add=lambda inp: _NS(name='Loft1'),
+    ),
+    sweepFeatures=_NS(
+        createInput=lambda p, path, op: _NS(),
+        add=lambda inp: _NS(name='Sweep1'),
+    ),
+))
+_hide_ctx = features.BuildContext(
+    root=_mock_loft_root, index=0, params={}, um=None,
+    sketches={'p1': _sk_prof, 'p2': _sk_prof, 'r1': _sk_rail, 'path1': _sk_path},
+    features={}, last_feature=None, base_planes={}, axes_map={},
+    ops={'new_body': 3}, world={}, ex=str, cm=float, angle_ex=str, eval_count=int,
+)
+_saved_adsk_28 = sys.modules.get('adsk'), sys.modules.get('adsk.core'), sys.modules.get('adsk.fusion')
+try:
+    _m_core = types.ModuleType('adsk.core')
+    _m_core.ObjectCollection = types.SimpleNamespace(create=lambda: _NS(add=lambda x: None))
+    _m_fus = types.ModuleType('adsk.fusion')
+    _m_fus.FeatureOperations = types.SimpleNamespace(NewBodyFeatureOperation=3)
+    _m_adsk = types.ModuleType('adsk')
+    _m_adsk.core = _m_core
+    _m_adsk.fusion = _m_fus
+    sys.modules['adsk'] = _m_adsk
+    sys.modules['adsk.core'] = _m_core
+    sys.modules['adsk.fusion'] = _m_fus
+    features.get_feature('loft').execute({'op': 'loft', 'sketches': ['p1', 'p2'], 'rails': ['r1'], 'mode': 'new_body'}, _hide_ctx)
+    assert _sk_rail.isLightBulbOn is False and _sk_rail.isVisible is False
+    features.get_feature('sweep').execute({'op': 'sweep', 'sketch': 'p1', 'path': 'path1', 'mode': 'new_body'}, _hide_ctx)
+    assert _sk_path.isLightBulbOn is False and _sk_path.isVisible is False
+finally:
+    for _k, _v in zip(('adsk', 'adsk.core', 'adsk.fusion'), _saved_adsk_28):
+        if _v is None:
+            sys.modules.pop(_k, None)
+        else:
+            sys.modules[_k] = _v
+
+# 28e. ensure_component renames when component still has previous auto-assigned name, preserves manual renames
+_ec_comp = _NS(name='test thread')
+_ec_occ = _NS(component=_ec_comp, isValid=True)
+_ec_design = _NS(findEntityByToken=lambda tok: [_ec_occ] if tok == 'tok-ec' else [])
+assert dsl.ensure_component(_ec_design, 'tok-ec', 'adapter g12', prev_name='test thread') is _ec_occ
+assert _ec_comp.name == 'adapter g12'
+# Manual rename by user must NOT be clobbered
+_ec_comp.name = 'My Custom Part'
+assert dsl.ensure_component(_ec_design, 'tok-ec', 'adapter v2', prev_name='adapter g12') is _ec_occ
+assert _ec_comp.name == 'My Custom Part'
+
+# ---------------------------------------------------------------------------
+# 29. Asymmetric chamfer: two-distance (distance + distance2), distance+angle, flip, sync & import
+# ---------------------------------------------------------------------------
+_ch_base_tl = [
+    {'op': 'sketch', 'id': 's1', 'plane': 'xy',
+     'entities': [{'type': 'center_rectangle', 'center': [0, 0], 'width': '40 mm', 'height': '40 mm'}]},
+    {'op': 'extrude', 'id': 'e1', 'sketch': 's1', 'distance': '20 mm', 'mode': 'new_body'},
+]
+validate({'name': 'asym_chamfer', 'parameters': {'c1': '3 mm', 'c2': '1.5 mm'},
+          'timeline': _ch_base_tl + [{'op': 'chamfer', 'distance': 'c1', 'distance2': 'c2', 'flip': True, 'edges': 'top'}]})
+validate({'name': 'ang_chamfer', 'parameters': {'c1': '3 mm', 'ang': '30 deg'},
+          'timeline': _ch_base_tl + [{'op': 'chamfer', 'distance': 'c1', 'angle': 'ang', 'flip': False, 'edges': 'top'}]})
+for _bad_ch, _cmsg in [
+    ({'op': 'chamfer', 'distance': '2 mm', 'distance2': '1 mm', 'angle': '30 deg', 'edges': 'top'}, 'cannot specify both'),
+    ({'op': 'chamfer', 'distance': '2 mm', 'distance2': True, 'edges': 'top'}, 'distance2 must be a length'),
+    ({'op': 'chamfer', 'distance': '2 mm', 'angle': False, 'edges': 'top'}, 'angle must be an angle'),
+    ({'op': 'chamfer', 'distance': '2 mm', 'distance2': '1 mm', 'flip': 'yes', 'edges': 'top'}, 'flip must be true or false'),
+]:
+    try:
+        validate({'timeline': _ch_base_tl + [_bad_ch]})
+    except ValueError as _e:
+        assert _cmsg in str(_e), (_cmsg, str(_e))
+    else:
+        raise AssertionError(f'expected chamfer validation error: {_cmsg}')
+
+# Execution tests (createInput2 and legacy createInput)
+_ch_calls = []
+_ch_edge = _NS(
+    startVertex=_NS(geometry=_P(0, 0, 2)), endVertex=_NS(geometry=_P(4, 0, 2)),
+    geometry=_NS(curveType=0),
+)
+_ch_body = _NS(
+    edges=_Coll([_ch_edge]),
+    boundingBox=_NS(minPoint=_P(0, 0, 0), maxPoint=_P(4, 4, 2)),
+)
+
+
+class _MockChamferEdgeSets:
+    def addEqualDistanceChamferEdgeSet(self, col, d, tc):
+        _ch_calls.append(('eq', d, tc))
+
+    def addTwoDistancesChamferEdgeSet(self, col, d1, d2, flip, tc):
+        _ch_calls.append(('two', d1, d2, flip, tc))
+
+    def addDistanceAndAngleChamferEdgeSet(self, col, d, ang, flip, tc):
+        _ch_calls.append(('ang', d, ang, flip, tc))
+
+
+_ch_root2 = _NS(
+    bRepBodies=_Coll([_ch_body]),
+    features=_NS(chamferFeatures=_NS(
+        createInput2=lambda: _NS(chamferEdgeSets=_MockChamferEdgeSets()),
+        add=lambda inp: _NS(name='Chamfer1'),
+    )),
+)
+_ch_ctx = features.BuildContext(
+    root=_ch_root2, index=0, params={}, um=None, sketches={}, features={}, last_feature=None,
+    base_planes={}, axes_map={}, ops={}, world={},
+    ex=lambda v: str(v), cm=float, angle_ex=lambda v: str(v), eval_count=int,
+)
+_saved_adsk_29 = sys.modules.get('adsk'), sys.modules.get('adsk.core')
+try:
+    _m_core29 = types.ModuleType('adsk.core')
+    _m_core29.ObjectCollection = types.SimpleNamespace(create=lambda: _NS(add=lambda x: None))
+    _m_core29.ValueInput = types.SimpleNamespace(createByString=lambda s: s)
+    _m_adsk29 = types.ModuleType('adsk')
+    _m_adsk29.core = _m_core29
+    sys.modules['adsk'] = _m_adsk29
+    sys.modules['adsk.core'] = _m_core29
+
+    _ch_feat = features.get_feature('chamfer')
+    _ch_feat.execute({'op': 'chamfer', 'distance': '2 mm', 'edges': 'all'}, _ch_ctx)
+    assert _ch_calls[-1] == ('eq', '2 mm', True)
+    _ch_feat.execute({'op': 'chamfer', 'distance': '3 mm', 'distance2': '1.5 mm', 'flip': True, 'edges': 'all'}, _ch_ctx)
+    assert _ch_calls[-1] == ('two', '3 mm', '1.5 mm', True, True)
+    _ch_feat.execute({'op': 'chamfer', 'distance': '4 mm', 'angle': '30 deg', 'flip': False, 'edges': 'all'}, _ch_ctx)
+    assert _ch_calls[-1] == ('ang', '4 mm', '30 deg', False, True)
+
+    # Legacy createInput fallback
+    _ch_root_old = _NS(
+        bRepBodies=_Coll([_ch_body]),
+        features=_NS(chamferFeatures=_NS(
+            createInput=lambda col, tc: _NS(
+                setToTwoDistances=lambda a, b: _ch_calls.append(('old_two', a, b)),
+                setToDistanceAndAngle=lambda a, b: _ch_calls.append(('old_ang', a, b)),
+            ),
+            add=lambda inp: _NS(name='ChamferOld'),
+        )),
+    )
+    _ch_ctx_old = features.BuildContext(
+        root=_ch_root_old, index=0, params={}, um=None, sketches={}, features={}, last_feature=None,
+        base_planes={}, axes_map={}, ops={}, world={},
+        ex=lambda v: str(v), cm=float, angle_ex=lambda v: str(v), eval_count=int,
+    )
+    _ch_feat.execute({'op': 'chamfer', 'distance': '3 mm', 'distance2': '1 mm', 'flip': True, 'edges': 'all'}, _ch_ctx_old)
+    assert _ch_calls[-1] == ('old_two', '1 mm', '3 mm')
+    _ch_feat.execute({'op': 'chamfer', 'distance': '3 mm', 'angle': '25 deg', 'edges': 'all'}, _ch_ctx_old)
+    assert _ch_calls[-1] == ('old_ang', '3 mm', '25 deg')
+finally:
+    for _k, _v in zip(('adsk', 'adsk.core'), _saved_adsk_29):
+        if _v is None:
+            sys.modules.pop(_k, None)
+        else:
+            sys.modules[_k] = _v
+
+# Sync & import for two-distance chamfer
+_ch_two_es = _NS(
+    distanceOne=_NS(expression='3.5 mm'),
+    distanceTwo=_NS(expression='1.2 mm'),
+    isFlipped=True,
+    edges=_Coll([]),
+)
+_ch_sync_ent = _mk_ent('tok-ch-two', 'adsk::fusion::ChamferFeature', name='Chamfer1', edgeSets=_Coll([_ch_two_es]))
+_ch_sync_tl = _NS(isGroup=False, isSuppressed=False, isRolledBack=False, entity=_ch_sync_ent, index=0, parentGroup=None)
+_ch_sync_grp = _NS(name='VibeShaper — ch v1', count=1, item=lambda i: _ch_sync_tl)
+_ch_sync_design = _NS(
+    userParameters=_Coll([]),
+    allParameters=_Coll([]),
+    rootComponent=_NS(name='Root', entityToken='tok-ch-root', bRepBodies=_Coll([]), sketches=_Coll([]), occurrences=_Coll([])),
+    timeline=_NS(count=1, item=lambda i: _ch_sync_tl, timelineGroups=_NS(count=1, item=lambda i: _ch_sync_grp)),
+)
+_ch_sync_ver = {
+    'n': 1, 'group_name': 'VibeShaper — ch v1', 'param_map': {},
+    'dsl': {'name': 'ch', 'parameters': {}, 'timeline': [
+        {'op': 'chamfer', 'distance': '2 mm', 'edges': 'top'},
+    ]},
+}
+_ch_sres = dsl.sync_version(_ch_sync_design, _ch_sync_ver)
+assert _ch_sres['changed']
+assert _ch_sync_ver['dsl']['timeline'][0]['distance'] == '3.5 mm'
+assert _ch_sync_ver['dsl']['timeline'][0]['distance2'] == '1.2 mm'
+assert _ch_sync_ver['dsl']['timeline'][0]['flip'] is True
+
+_ch_imp_design = _NS(
+    userParameters=_Coll([]),
+    allParameters=_Coll([]),
+    rootComponent=_NS(name='Part', entityToken='tok-imp-ch-root', bRepBodies=_Coll([]), sketches=_Coll([]), occurrences=_Coll([])),
+    timeline=_NS(count=1, item=lambda i: _ch_sync_tl, timelineGroups=_NS(count=0, item=lambda i: None)),
+)
+_ch_imp_res = dsl.import_design(_ch_imp_design)
+assert _ch_imp_res['dsl']['timeline'][0]['distance'] == '3.5 mm'
+assert _ch_imp_res['dsl']['timeline'][0]['distance2'] == '1.2 mm'
+assert _ch_imp_res['dsl']['timeline'][0]['flip'] is True
+
+# ---------------------------------------------------------------------------
+# 30. MCP target document guard (document_id, chat_id, list_documents, activate_document)
+# ---------------------------------------------------------------------------
+# 30a. MCP tool schemas include list_documents, activate_document, and required document_id on write tools
+_doc_tools = {t['name']: t for t in mcp_mod.BUILTIN_TOOLS}
+assert 'list_documents' in _doc_tools and 'activate_document' in _doc_tools
+assert _doc_tools['activate_document']['inputSchema']['required'] == ['document_id']
+for _wtool in ('build_dsl', 'set_parameter', 'sync_dsl', 'import_dsl'):
+    assert 'document_id' in _doc_tools[_wtool]['inputSchema']['properties'], _wtool
+    assert 'document_id' in _doc_tools[_wtool]['inputSchema'].get('required', []), _wtool
+
+# 30b. get_overview exposes document_id (prefers dataFile.id, falls back to creationId)
+_ov_reg = {}
+_ov_root = _Ent(_ov_reg, 'tok-ov-r', 'adsk::fusion::Component', name='Root',
+                bRepBodies=_Coll([]), sketches=_Coll([]), constructionPlanes=_Coll([]),
+                occurrences=_Coll([]), allOccurrences=_Coll([]))
+_ov_des1 = _NS(rootComponent=_ov_root, designIntent=0,
+               parentDocument=_NS(name='Adapter', creationId='cid-1', dataFile=_NS(id='df-1')),
+               unitsManager=_NS(defaultLengthUnits='mm'), userParameters=_Coll([]), timeline=_Coll([]))
+assert dt.get_overview(dt.Context(_ov_des1, dt.Refs()), {})['document_id'] == 'df-1'
+_ov_des2 = _NS(rootComponent=_ov_root, designIntent=0,
+               parentDocument=_NS(name='Untitled', creationId='cid-unsaved', dataFile=None),
+               unitsManager=_NS(defaultLengthUnits='mm'), userParameters=_Coll([]), timeline=_Coll([]))
+assert dt.get_overview(dt.Context(_ov_des2, dt.Refs()), {})['document_id'] == 'cid-unsaved'
+
+# 30c. Multi-document guard, chat_id guard, Save-As copy disambiguation, and activate_document via MCP RPC
+_h_app = e2e._app()
+_doc_a_des = H.Design()
+_doc_b_des = H.Design()
+
+
+class _FakeOpenDoc:
+    def __init__(self, name, creation_id, data_file_id, des, active_ref):
+        self.name = name
+        self.creationId = creation_id
+        self.dataFile = _NS(id=data_file_id) if data_file_id else None
+        self.isSaved = bool(data_file_id)
+        self.isModified = False
+        self._des = des
+        self._active_ref = active_ref
+        self.products = _NS(itemByProductType=lambda pt: self._des if pt == 'DesignProductType' else None)
+        self._des.parentDocument = self
+
+    @property
+    def isActive(self):
+        return self._active_ref[0] is self
+
+    def activate(self):
+        self._active_ref[0] = self
+        H.design = self._des
+        _h_app.activeProduct = self._des
+        _h_app.activeDocument = self
+        return True
+
+
+_active_doc_ref = [None]
+_doc_a = _FakeOpenDoc('Adapter_G12', 'cid-a', 'df-a', _doc_a_des, _active_doc_ref)
+_doc_b = _FakeOpenDoc('Enclosure_v3', 'cid-b', 'df-b', _doc_b_des, _active_doc_ref)
+_doc_a_copy = _FakeOpenDoc('Adapter_G12_Copy', 'cid-a', 'df-a-copy', H.Design(), _active_doc_ref)
+
+_saved_h_design = H.design
+_saved_app_prod = _h_app.activeProduct
+_saved_app_docs = getattr(_h_app, 'documents', None)
+_saved_app_adoc = getattr(_h_app, 'activeDocument', None)
+try:
+    _h_app.documents = _NS(
+        count=3,
+        item=lambda i, _ds=(_doc_a, _doc_b, _doc_a_copy): _NS(
+            name=_ds[i].name, creationId=_ds[i].creationId, dataFile=_ds[i].dataFile,
+            isSaved=_ds[i].isSaved, isModified=_ds[i].isModified, isActive=_ds[i].isActive,
+            products=_ds[i].products, activate=_ds[i].activate,
+        ),  # fresh wrapper per item(i), matching Fusion's SWIG C++/Python proxy behavior
+    )
+    _doc_a.activate()
+    e2e._store(reload=True)
+
+    # list_documents returns all 3 open tabs with Adapter_G12 active
+    _ld_rpc = _call_on_bg(lambda: mcp_mod.handle_rpc(
+        {'jsonrpc': '2.0', 'id': 300, 'method': 'tools/call', 'params': {'name': 'list_documents', 'arguments': {}}},
+        _svc_host,
+    ))
+    _ld_data = json.loads(_ld_rpc['result']['content'][0]['text'])
+    assert _ld_data['active_document_id'] == 'df-a' and _ld_data['active_document'] == 'Adapter_G12'
+    assert [d['document_id'] for d in _ld_data['documents']] == ['df-a', 'df-b', 'df-a-copy']
+    assert _ld_data['documents'][0]['active'] is True and _ld_data['documents'][1]['active'] is False
+
+    # Missing document_id on MCP build_dsl is REFUSED with active_document_id hint
+    _builds_30 = H.builds
+    _no_id_rpc = _call_on_bg(lambda: mcp_mod.handle_rpc(
+        {'jsonrpc': '2.0', 'id': 301, 'method': 'tools/call',
+         'params': {'name': 'build_dsl', 'arguments': {'dsl': _stop_dsl(42)}}},
+        _svc_host,
+    ))
+    assert _no_id_rpc['result']['isError'] is True
+    _no_id_body = json.loads(_no_id_rpc['result']['content'][0]['text'])
+    assert _no_id_body['code'] == 'document_id_required' and _no_id_body['active_document_id'] == 'df-a'
+    assert H.builds == _builds_30
+
+    # Valid document_id builds cleanly on Doc A and returns document_id + chat_id
+    _ok_bld_rpc = _call_on_bg(lambda: mcp_mod.handle_rpc(
+        {'jsonrpc': '2.0', 'id': 302, 'method': 'tools/call',
+         'params': {'name': 'build_dsl', 'arguments': {'dsl': _stop_dsl(42), 'document_id': 'df-a'}}},
+        _svc_host,
+    ))
+    assert _ok_bld_rpc['result']['isError'] is False
+    _ok_bld_body = json.loads(_ok_bld_rpc['result']['content'][0]['text'])
+    assert _ok_bld_body['ok'] is True and _ok_bld_body['document_id'] == 'df-a'
+    _doc_a_chat = _ok_bld_body['chat_id']
+    assert _doc_a_des.userParameters.d['stop_w'].expression == '42 mm'
+
+    # Unsaved-to-saved continuity: passing Doc A's creationId ('cid-a') still matches Doc A
+    _cid_prm_rpc = _call_on_bg(lambda: mcp_mod.handle_rpc(
+        {'jsonrpc': '2.0', 'id': 303, 'method': 'tools/call',
+         'params': {'name': 'set_parameter', 'arguments': {
+             'name': 'stop_w', 'expression': '44 mm', 'document_id': 'cid-a', 'chat_id': _doc_a_chat,
+         }}},
+        _svc_host,
+    ))
+    assert _cid_prm_rpc['result']['isError'] is False, _cid_prm_rpc
+    assert _doc_a_des.userParameters.d['stop_w'].expression == '44 mm'
+
+    # Wrong chat_id in active Doc A is REFUSED
+    _bad_chat_rpc = _call_on_bg(lambda: mcp_mod.handle_rpc(
+        {'jsonrpc': '2.0', 'id': 304, 'method': 'tools/call',
+         'params': {'name': 'build_dsl', 'arguments': {
+             'dsl': _stop_dsl(99), 'document_id': 'df-a', 'chat_id': 'nonexistent_chat',
+         }}},
+        _svc_host,
+    ))
+    assert _bad_chat_rpc['result']['isError'] is True
+    assert json.loads(_bad_chat_rpc['result']['content'][0]['text'])['code'] == 'chat_not_found'
+
+    # User switches Fusion 360 to Doc B (Enclosure_v3)!
+    _doc_b.activate()
+    e2e._store(reload=True)
+    _builds_before_b = H.builds
+
+    # Every mutating MCP tool targeting Doc A MUST BE REFUSED while Doc B is active
+    for _rid, _tname, _targs in (
+        (305, 'build_dsl', {'dsl': _stop_dsl(88), 'document_id': 'df-a', 'chat_id': _doc_a_chat}),
+        (306, 'set_parameter', {'name': 'stop_w', 'expression': '88 mm', 'document_id': 'df-a'}),
+        (307, 'sync_dsl', {'document_id': 'df-a'}),
+        (308, 'import_dsl', {'document_id': 'df-a'}),
+    ):
+        _mis_rpc = _call_on_bg(lambda _id=_rid, _n=_tname, _a=_targs: mcp_mod.handle_rpc(
+            {'jsonrpc': '2.0', 'id': _id, 'method': 'tools/call', 'params': {'name': _n, 'arguments': _a}},
+            _svc_host,
+        ))
+        assert _mis_rpc['result']['isError'] is True, _tname
+        _mis_body = json.loads(_mis_rpc['result']['content'][0]['text'])
+        assert _mis_body['code'] == 'document_mismatch', (_tname, _mis_body)
+        assert _mis_body['active_document'] == 'Enclosure_v3' and _mis_body['active_document_id'] == 'df-b'
+        assert _mis_body['target_document'] == 'Adapter_G12' and _mis_body['target_is_open'] is True
+    # Doc B must remain 100% untouched!
+    assert H.builds == _builds_before_b and not _doc_b_des.userParameters.d
+
+    # Save-As copy disambiguation: Doc A Copy shares creationId='cid-a' but has dataFile.id='df-a-copy'
+    _doc_a_copy.activate()
+    e2e._store(reload=True)
+    _copy_rpc = _call_on_bg(lambda: mcp_mod.handle_rpc(
+        {'jsonrpc': '2.0', 'id': 309, 'method': 'tools/call',
+         'params': {'name': 'build_dsl', 'arguments': {'dsl': _stop_dsl(77), 'document_id': 'df-a'}}},
+        _svc_host,
+    ))
+    assert _copy_rpc['result']['isError'] is True
+    assert json.loads(_copy_rpc['result']['content'][0]['text'])['code'] == 'document_mismatch'
+
+    # Explicit activate_document switches back to Doc A, then build succeeds
+    _act_rpc = _call_on_bg(lambda: mcp_mod.handle_rpc(
+        {'jsonrpc': '2.0', 'id': 310, 'method': 'tools/call',
+         'params': {'name': 'activate_document', 'arguments': {'document_id': 'df-a'}}},
+        _svc_host,
+    ))
+    assert _act_rpc['result']['isError'] is False
+    _act_body = json.loads(_act_rpc['result']['content'][0]['text'])
+    assert _act_body['ok'] is True and _act_body['document_id'] == 'df-a' and _doc_a.isActive
+    _resumed_rpc = _call_on_bg(lambda: mcp_mod.handle_rpc(
+        {'jsonrpc': '2.0', 'id': 311, 'method': 'tools/call',
+         'params': {'name': 'build_dsl', 'arguments': {
+             'dsl': _stop_dsl(60), 'document_id': 'df-a', 'chat_id': _doc_a_chat,
+         }}},
+        _svc_host,
+    ))
+    assert _resumed_rpc['result']['isError'] is False
+    assert _doc_a_des.userParameters.d['stop_w'].expression == '60 mm'
+    # Fusion-prefixed parameter name in set_parameter maps back to DSL key cleanly
+    _c_a = e2e._store().get(_doc_a_chat)
+    _v_a = _c_a.current_version()
+    _doc_a_des.userParameters.d['prefixed_stop_w'] = _doc_a_des.userParameters.d.pop('stop_w')
+    _doc_a_des.userParameters.d['prefixed_stop_w'].name = 'prefixed_stop_w'
+    _v_a['param_map'] = {'stop_w': 'prefixed_stop_w'}
+    _pref_rpc = _call_on_bg(lambda: mcp_mod.handle_rpc(
+        {'jsonrpc': '2.0', 'id': 312, 'method': 'tools/call',
+         'params': {'name': 'set_parameter', 'arguments': {
+             'name': 'prefixed_stop_w', 'expression': '52 mm', 'document_id': 'df-a', 'chat_id': _doc_a_chat,
+         }}},
+        _svc_host,
+    ))
+    assert _pref_rpc['result']['isError'] is False, _pref_rpc
+    assert _doc_a_des.userParameters.d['prefixed_stop_w'].expression == '52 mm'
+    assert _v_a['dsl']['parameters']['stop_w'] == '52 mm'
+finally:
+    H.design = _saved_h_design
+    _h_app.activeProduct = _saved_app_prod
+    _h_app.documents = _saved_app_docs
+    _h_app.activeDocument = _saved_app_adoc
+    e2e._store(reload=True)
+
+# 30d. delete_version deletes chained user parameters in reverse dependency order
+_dep_params = {'base_len': '15 mm', 'z_mid': 'base_len + 10 mm', 'z_top': 'z_mid + 5 mm'}
+
+
+class _DepParam:
+    def __init__(self, name):
+        self.name = name
+
+    def deleteMe(self):
+        # Simulate Fusion refusing deletion while another parameter expression still references `self.name`
+        for other_k, other_expr in _dep_params.items():
+            if other_k != self.name and _re.search(rf'\b{_re.escape(self.name)}\b', other_expr):
+                return False
+        _dep_params.pop(self.name, None)
+        return True
+
+
+_dep_design = _NS(
+    timeline=_NS(timelineGroups=_Coll([]), moveToEnd=lambda: None),
+    userParameters=_NS(itemByName=lambda n: _DepParam(n) if n in _dep_params else None),
+    findEntityByToken=lambda tok: [],
+)
+dsl.delete_version(_dep_design, None, param_names=['base_len', 'z_mid', 'z_top'])
+assert _dep_params == {}, _dep_params
+
+# ---------------------------------------------------------------------------
+# 31. Build progress visibility: Fusion ProgressDialog (when panel closed) + Stop cancel + MCP SSE progress
+# ---------------------------------------------------------------------------
+H.progress_dialog.clear()
+H.progress_bar.clear()
+_prog_events = []
+_pal_31 = H.palettes.get('VibeShaper_Palette')
+_saved_vis_31 = getattr(_pal_31, 'isVisible', True)
+try:
+    # Panel hidden (typical MCP usage): dedicated Fusion ProgressDialog shows overall step progress and hides
+    if _pal_31 is not None:
+        _pal_31.isVisible = False
+    _prog_dsl = lambda w: {
+        'name': 'prog_part', 'parameters': {'prog_w': f'{w} mm'},
+        'timeline': [
+            {'op': 'sketch', 'id': 'ps1', 'plane': 'xy',
+             'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': 'prog_w'}]},
+            {'op': 'extrude', 'id': 'pe1', 'sketch': 'ps1', 'distance': '10 mm', 'mode': 'new_body'},
+        ],
+    }
+    _prog_res = _call_on_bg(lambda: _svc_host.build_dsl(
+        _prog_dsl(58), True, None,
+        on_progress=lambda done, total, label: _prog_events.append((done, total, label)),
+    ))
+    assert _prog_res['ok'] is True, _prog_res
+    assert any(ev[0] == 'show' and 'prog part' in ev[1] and ev[3] == 0 and ev[4] >= 2 for ev in H.progress_dialog), H.progress_dialog
+    assert any(ev[0] == 'val' and ev[1] >= 1 for ev in H.progress_dialog), H.progress_dialog
+    assert H.progress_dialog[-1] == ('hide',), H.progress_dialog
+    assert H.progress_bar == []  # never touches Fusion's singleton compute status bar
+    assert len(_prog_events) >= 3 and _prog_events[-1][0] == _prog_events[-1][1] and _prog_events[-1][2] == 'Done', _prog_events
+
+    # Clicking Stop in ProgressDialog cancels & rolls back the MCP build cleanly
+    H.progress_dialog.clear()
+    H.cancel_on_step = 1
+    _cancel_res = _call_on_bg(lambda: _svc_host.build_dsl(_prog_dsl(62), False, None))
+    H.cancel_on_step = None
+    assert _cancel_res['ok'] is False and 'stopped' in _cancel_res['error'].lower(), _cancel_res
+    assert H.progress_dialog[-1] == ('hide',), H.progress_dialog
+    assert H.design.userParameters.d['prog_w'].expression == '58 mm'  # rolled back cleanly!
+
+    # Panel visible: progress goes to panel only (no floating ProgressDialog)
+    H.progress_dialog.clear()
+    if _pal_31 is not None:
+        _pal_31.isVisible = True
+    _prog_res2 = _call_on_bg(lambda: _svc_host.build_dsl(_prog_dsl(59), False, None))
+    assert _prog_res2['ok'] is True, _prog_res2
+    assert H.progress_dialog == [] and H.progress_bar == [], (H.progress_dialog, H.progress_bar)
+finally:
+    H.cancel_on_step = None
+    if _pal_31 is not None:
+        _pal_31.isVisible = _saved_vis_31
+
+# MCP Streamable HTTP SSE progress streaming when client passes _meta.progressToken + Accept: text/event-stream
+import socket as _sock31
+with _sock31.socket() as _s31:
+    _s31.bind(('127.0.0.1', 0))
+    _sse_port = _s31.getsockname()[1]
+
+_sse_svc = mcp_mod.MCPService()
+
+
+def _sse_fake_build(raw, new_chat=False, mode=None, document_id=None, chat_id=None,
+                    require_document_id=False, on_progress=None):
+    if on_progress:
+        on_progress(0, 2, 'Creating parameters')
+        on_progress(1, 2, 'extrude body')
+        on_progress(2, 2, 'Done')
+    return {'ok': True, 'version': 1, 'document_id': document_id}
+
+
+_sse_host = svc_reg.ServiceHost(
+    tools=lambda: [], run_tool=lambda n, a: {}, dsl_spec=lambda: '', validate_dsl=lambda d: {'valid': True},
+    build_dsl=_sse_fake_build, get_current_dsl=lambda: {}, set_parameter=lambda n, e, **k: {'ok': True},
+    get_bom=lambda: {}, log=lambda *_: None,
+)
+_sse_svc.apply({'enabled': True, 'port': _sse_port}, _sse_host)
+try:
+    _sse_payload = json.dumps({
+        'jsonrpc': '2.0', 'id': 77, 'method': 'tools/call',
+        'params': {
+            'name': 'build_dsl',
+            'arguments': {'dsl': _stop_dsl(58), 'document_id': 'doc-sse'},
+            '_meta': {'progressToken': 'tok-42'},
+        },
+    }).encode('utf-8')
+    _sse_req = urllib.request.Request(
+        f'http://127.0.0.1:{_sse_port}/mcp',
+        data=_sse_payload,
+        headers={'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream'},
+        method='POST',
+    )
+    with urllib.request.urlopen(_sse_req, timeout=5) as _sse_resp:
+        assert 'text/event-stream' in (_sse_resp.headers.get('Content-Type') or '').lower()
+        _raw_sse = _sse_resp.read().decode('utf-8')
+    _frames = [json.loads(ln[5:].strip()) for ln in _raw_sse.splitlines() if ln.startswith('data:')]
+    _notifs = [f for f in _frames if f.get('method') == 'notifications/progress']
+    _final = [f for f in _frames if f.get('id') == 77]
+    assert len(_notifs) == 3, _frames
+    assert [n['params'] for n in _notifs] == [
+        {'progressToken': 'tok-42', 'progress': 0, 'total': 2, 'message': 'Creating parameters'},
+        {'progressToken': 'tok-42', 'progress': 1, 'total': 2, 'message': 'extrude body'},
+        {'progressToken': 'tok-42', 'progress': 2, 'total': 2, 'message': 'Done'},
+    ], _notifs
+    assert len(_final) == 1 and _final[0]['result']['isError'] is False
+finally:
+    _sse_svc.stop()
+
+# ---------------------------------------------------------------------------
+# 32. Viewport capture: guaranteed fit before snapshot, CT-like section views, and Inspect ProgressDialog
+# ---------------------------------------------------------------------------
+_v32_events = []
+_v32_created_secs = []
+_v32_deleted_secs = []
+
+
+class _FakeCam32:
+    def __init__(self):
+        self.eye = _P(10, -10, 8)
+        self.target = _P(0, 0, 0)
+        self.upVector = _P(0, 0, 1)
+        self.viewExtents = 12.5
+        self.isSmoothTransition = True
+        self.isFitView = False
+
+
+class _FakeVP32:
+    def __init__(self):
+        self._cam = _FakeCam32()
+
+    @property
+    def camera(self):
+        return self._cam
+
+    @camera.setter
+    def camera(self, c):
+        self._cam = c
+        _v32_events.append(('cam', round(c.eye.x, 2), round(c.eye.y, 2), round(c.eye.z, 2), c.isFitView, c.isSmoothTransition))
+
+    def fit(self):
+        _v32_events.append(('fit',))
+
+    def refresh(self):
+        _v32_events.append(('refresh',))
+
+    def saveAsImageFile(self, path, w, h):
+        _v32_events.append(('save', w, h))
+        pathlib.Path(path).write_bytes(b'\x89PNG\r\n\x1a\nfake')
+        return True
+
+
+class _FakeSecObj32:
+    def __init__(self, plane_name, dist_cm, flipped, hatch):
+        self.plane_name = plane_name
+        self.dist_cm = dist_cm
+        self.flipped = flipped
+        self.isHatchShown = hatch
+        self.isLightBulbOn = True
+
+    def deleteMe(self):
+        _v32_deleted_secs.append((self.plane_name, round(self.dist_cm, 4), self.flipped))
+        return True
+
+
+class _FakeSecAnalyses32:
+    def __init__(self, existing):
+        self._existing = list(existing)
+
+    @property
+    def count(self):
+        return len(self._existing)
+
+    def item(self, i):
+        return self._existing[i]
+
+    def createInput(self, plane, dist_cm):
+        inp = _NS(plane=plane, dist_cm=dist_cm, flipped=False, isHatchShown=True)
+        inp.flip = lambda: setattr(inp, 'flipped', not inp.flipped)
+        return inp
+
+    def add(self, inp):
+        s = _FakeSecObj32(inp.plane.name, inp.dist_cm, inp.flipped, inp.isHatchShown)
+        _v32_created_secs.append((inp.plane.name, round(inp.dist_cm, 4), inp.flipped, inp.isHatchShown))
+        return s
+
+
+_existing_sec32 = _NS(isLightBulbOn=True)
+_analyses32 = _NS(isLightBulbOn=False, sectionAnalyses=_FakeSecAnalyses32([_existing_sec32]))
+_body32 = _NS(isVisible=True, boundingBox=_NS(minPoint=_P(0, -1, 0), maxPoint=_P(2, 1, 5)))  # 0..20, -10..10, 0..50 mm
+_root32 = _NS(
+    bRepBodies=_Coll([_body32]),
+    allOccurrences=_Coll([]),
+    yZConstructionPlane=_NS(name='YZ', geometry=_NS(normal=_P(1, 0, 0))),
+    xZConstructionPlane=_NS(name='XZ', geometry=_NS(normal=_P(0, -1, 0))),  # Fusion's XZ plane normal is -Y
+    xYConstructionPlane=_NS(name='XY', geometry=_NS(normal=_P(0, 0, 1))),
+)
+_des32 = _NS(rootComponent=_root32, analyses=_analyses32)
+_vp32 = _FakeVP32()
+_app32 = _NS(activeViewport=_vp32)
+_p32_ticks = []
+_ctx32 = toolbox.ToolContext(_app32, _des32, {}, progress=lambda d, t, lbl: _p32_ticks.append((d, t, lbl)))
+
+# 32a. Fit is guaranteed before snapshot even on "current" view, and viewExtents is restored
+_r32_cur = vt.capture_viewport(_ctx32, {'views': ['current']})
+assert _r32_cur['views'] == ['current'] and ('fit',) in _v32_events
+assert _v32_events.index(('fit',)) < _v32_events.index(('save', 800, 600))
+assert _vp32.camera.viewExtents == 12.5
+
+# 32b. CT-like sections: single offset (with -Y normal sign inversion), explicit offsets, and auto-spaced slices
+_v32_events.clear()
+_v32_created_secs.clear()
+_v32_deleted_secs.clear()
+_p32_ticks.clear()
+_r32_ct = vt.capture_viewport(_ctx32, {
+    'sections': [
+        {'axis': 'y', 'offset': 5, 'view': 'iso'},          # XZ normal=-Y -> dist_cm = -0.5
+        {'axis': 'x', 'offset': 'center', 'flip': True},    # midpoint of 0..20 = 10 mm -> dist_cm = 1.0, default view 'left'
+        {'axis': 'z', 'slices': 3, 'hatch': False},         # 0..50 mm with 10% pad -> 5, 25, 45 mm
+    ],
+})
+assert _r32_ct['views'] == [] and _r32_ct['count'] == 5
+assert [(s['axis'], s['offset_mm'], s['view'], s['flip']) for s in _r32_ct['sections']] == [
+    ('y', 5.0, 'iso', False),
+    ('x', 10.0, 'left', True),
+    ('z', 5.0, 'top', False),
+    ('z', 25.0, 'top', False),
+    ('z', 45.0, 'top', False),
+], _r32_ct['sections']
+assert _v32_created_secs == [
+    ('XZ', -0.5, False, True),
+    ('YZ', 1.0, True, True),
+    ('XY', 0.5, False, False),
+    ('XY', 2.5, False, False),
+    ('XY', 4.5, False, False),
+], _v32_created_secs
+assert len(_v32_deleted_secs) == 5  # every temporary section cleaned up!
+assert _existing_sec32.isLightBulbOn is True and _analyses32.isLightBulbOn is False  # restored!
+assert _p32_ticks[-1] == (5, 5, 'Done') and len(_p32_ticks) == 6
+assert vt.label('capture_viewport', {}, _r32_ct) == 'Captured viewport (5 sections)'
+
+# Validation checks for sections
+for _bad_sec, _smsg in [
+    ({'sections': [{'axis': 'w'}]}, 'axis must be'),
+    ({'sections': [{'axis': 'z', 'offset': 5, 'slices': 3}]}, 'at most one'),
+    ({'sections': [{'axis': 'z', 'slices': 1}]}, 'between 2 and'),
+    ({'views': ['iso', 'front', 'right', 'top'], 'sections': [{'axis': 'z', 'slices': 5}]}, 'At most 8'),
+]:
+    try:
+        vt.capture_viewport(_ctx32, _bad_sec)
+    except toolbox.ToolError as _e:
+        assert _smsg in str(_e), (_smsg, str(_e))
+    else:
+        raise AssertionError(f'expected section validation error: {_smsg}')
+
+# 32c. E2E MCP inspect: capture_viewport shows ProgressDialog (even if panel is visible), get_overview does not
+_h_app32 = e2e._app()
+_saved_vp32 = getattr(_h_app32, 'activeViewport', None)
+try:
+    _h_app32.activeViewport = _FakeVP32()
+    H.progress_dialog.clear()
+    _ov32 = _call_on_bg(lambda: _svc_host.run_tool('get_selection', {}))
+    assert 'items' in _ov32 and H.progress_dialog == [], (_ov32, H.progress_dialog)  # fast inspection does not flash dialog
+
+    H.progress_dialog.clear()
+    _cap32_ticks = []
+    _cap32 = _call_on_bg(lambda: _svc_host.run_tool(
+        'capture_viewport', {'views': ['iso', 'front']},
+        on_progress=lambda d, t, lbl: _cap32_ticks.append((d, t, lbl)),
+    ))
+    assert _cap32['count'] == 2 and _cap32['views'] == ['iso', 'front'], _cap32
+    assert any(ev[0] == 'show' and 'Inspecting' in ev[1] and ev[4] == 2 for ev in H.progress_dialog), H.progress_dialog
+    assert H.progress_dialog[-1] == ('hide',), H.progress_dialog
+    assert _cap32_ticks[-1] == (2, 2, 'Done'), _cap32_ticks
+finally:
+    _h_app32.activeViewport = _saved_vp32
+
+# 32d. Fixed-angle camera rotations around world axes (views + sections + non-compounding current)
+_e_r, _u_r = vt._apply_rotations((0, -1, 0), (0, 0, 1), [('z', 90.0)])
+assert tuple(round(v, 6) for v in _e_r) == (1.0, 0.0, 0.0) and tuple(round(v, 6) for v in _u_r) == (0.0, 0.0, 1.0)
+_e_t, _u_t = vt._apply_rotations((0, -1, 0), (0, 0, 1), [('x', -90.0)])
+assert tuple(round(v, 6) for v in _e_t) == (0.0, 0.0, 1.0) and tuple(round(v, 6) for v in _u_t) == (0.0, 1.0, 0.0)
+
+_rot_eyes = []
+
+
+class _RotVP32(_FakeVP32):
+    def saveAsImageFile(self, path, w, h):
+        _rot_eyes.append((round(self.camera.eye.x, 2), round(self.camera.eye.y, 2), round(self.camera.eye.z, 2),
+                          round(self.camera.upVector.x, 2), round(self.camera.upVector.y, 2), round(self.camera.upVector.z, 2)))
+        return super().saveAsImageFile(path, w, h)
+
+
+_rvp32 = _RotVP32()
+_rvp32.camera.eye = _P(0, -10, 0)  # start looking from front (-Y)
+_rvp32.camera.target = _P(0, 0, 0)
+_rvp32.camera.upVector = _P(0, 0, 1)
+_rctx32 = toolbox.ToolContext(_NS(activeViewport=_rvp32), _des32, {})
+_r32_rot = vt.capture_viewport(_rctx32, {
+    'views': [
+        {'view': 'front', 'rotate': [{'axis': 'z', 'angle': '90 deg'}]},
+        {'base': 'current', 'rotate': {'z': 90}},
+        {'base': 'current', 'rotate': {'z': 180}},  # relative to original (-Y), NOT compounded!
+    ],
+    'sections': [
+        {'axis': 'y', 'offset': 0, 'view': 'front', 'rotate': {'z': 30, 'x': -15}},
+    ],
+})
+assert _r32_rot['views'] == ['front[z+90°]', 'current[z+90°]', 'current[z+180°]'], _r32_rot['views']
+assert _r32_rot['sections'][0]['rotate'] == [{'axis': 'z', 'angle': 30.0}, {'axis': 'x', 'angle': -15.0}]
+# View 0 & 1 both rotated +90 deg around Z from -Y -> +X (10, 0, 0); View 2 rotated +180 deg -> +Y (0, 10, 0)
+assert _rot_eyes[0][:3] == (10.0, 0.0, 0.0) and _rot_eyes[1][:3] == (10.0, 0.0, 0.0), _rot_eyes
+assert _rot_eyes[2][:3] == (0.0, 10.0, 0.0), _rot_eyes
+# Original camera restored to (0, -10, 0)
+assert (round(_rvp32.camera.eye.x, 2), round(_rvp32.camera.eye.y, 2), round(_rvp32.camera.eye.z, 2)) == (0.0, -10.0, 0.0)
+for _bad_rot, _rmsg in [
+    ({'views': [{'view': 'front', 'rotate': [{'axis': 'w', 'angle': 30}]}]}, 'axis must be'),
+    ({'views': [{'view': 'front', 'rotate': {'z': 'fast'}}]}, 'invalid angle'),
+]:
+    try:
+        vt.capture_viewport(_rctx32, _bad_rot)
+    except toolbox.ToolError as _e:
+        assert _rmsg in str(_e), (_rmsg, str(_e))
+    else:
+        raise AssertionError(f'expected rotation validation error: {_rmsg}')
+
+# 32e. Regression: multi-slice sections stay active when Fusion auto-disables analyses.isLightBulbOn on delete/hide
+_ms_bulb_at_save = []
+_ms_live_secs = []
+
+
+class _FusionLikeSec:
+    def __init__(self, analyses_obj):
+        self._a = analyses_obj
+        self._bulb = True
+
+    @property
+    def isLightBulbOn(self):
+        return self._bulb
+
+    @isLightBulbOn.setter
+    def isLightBulbOn(self, v):
+        self._bulb = bool(v)
+        if not any(s._bulb for s in _ms_live_secs):
+            self._a.isLightBulbOn = False  # Fusion turns Analysis folder off when no analysis is visible
+
+    def deleteMe(self):
+        if self in _ms_live_secs:
+            _ms_live_secs.remove(self)
+        if not _ms_live_secs:
+            self._a.isLightBulbOn = False  # Fusion turns Analysis folder off when last section is deleted
+        return True
+
+
+_ms_analyses = _NS(isLightBulbOn=False)
+
+
+class _FusionLikeSecColl:
+    count = 0
+
+    def item(self, i):
+        return _ms_live_secs[i]
+
+    def createInput(self, plane, dist_cm):
+        inp = _NS(plane=plane, dist_cm=dist_cm, flipped=False, isHatchShown=True)
+        inp.flip = lambda: setattr(inp, 'flipped', not inp.flipped)
+        return inp
+
+    def add(self, inp):
+        s = _FusionLikeSec(_ms_analyses)
+        _ms_live_secs.append(s)
+        return s
+
+
+_ms_analyses.sectionAnalyses = _FusionLikeSecColl()
+_ms_des = _NS(rootComponent=_root32, analyses=_ms_analyses)
+
+
+class _MsVP(_FakeVP32):
+    def saveAsImageFile(self, path, w, h):
+        active_cnt = sum(1 for s in _ms_live_secs if s.isLightBulbOn)
+        _ms_bulb_at_save.append((_ms_analyses.isLightBulbOn, active_cnt))
+        return super().saveAsImageFile(path, w, h)
+
+
+_ms_res = vt.capture_viewport(
+    toolbox.ToolContext(_NS(activeViewport=_MsVP()), _ms_des, {}),
+    {'sections': [{'axis': 'y', 'offsets': [0, -18, -30]}, {'axis': 'y', 'offset': 0, 'flip': True}]},
+)
+assert _ms_res['count'] == 4
+# Default camera for axis='y' is 'back' (flip=False) and 'front' (flip=True)
+assert [s['view'] for s in _ms_res['sections']] == ['back', 'back', 'back', 'front'], _ms_res['sections']
+# On EVERY slice (not just slice 0!), analyses.isLightBulbOn is True and exactly 1 temp section is visible!
+assert _ms_bulb_at_save == [(True, 1), (True, 1), (True, 1), (True, 1)], _ms_bulb_at_save
+# All temporary sections deleted and Analysis folder restored afterward
+assert _ms_live_secs == [] and _ms_analyses.isLightBulbOn is False
+
+# ---------------------------------------------------------------------------
+# 33. Nested sub-assemblies, grounded instances, and all 7 Fusion motion joints
+# ---------------------------------------------------------------------------
+_box_tl33 = [
+    {'op': 'sketch', 'id': 's', 'plane': 'xy', 'entities': [
+        {'type': 'center_rectangle', 'center': [0, 0], 'width': 'w', 'height': 'w'}]},
+    {'op': 'extrude', 'sketch': 's', 'distance': 'h', 'mode': 'new_body'},
+]
+
+# 33a. Validation of nested sub-assemblies (3 levels) + all 7 motion joint types
+_asm33 = {
+    'name': 'mech_rig',
+    'parameters': {
+        'w': '20 mm', 'h': '10 mm', 'arm_x': '50 mm', 'stroke': '30 mm',
+        'swing_max': '45 deg', 'init_rot': '15 deg', 'offset_z': 'h + 5 mm',
+    },
+    'timeline': [],
+    'components': [
+        {'id': 'base', 'name': 'Base', 'material': 'Aluminum 6061', 'timeline': list(_box_tl33)},
+        {'id': 'slider_blk', 'name': 'Slider', 'timeline': list(_box_tl33)},
+        {'id': 'cyl_rod', 'name': 'Rod', 'timeline': list(_box_tl33)},
+        {'id': 'pin_arm', 'name': 'Pin Arm', 'timeline': list(_box_tl33)},
+        {'id': 'plate', 'name': 'Planar Plate', 'timeline': list(_box_tl33)},
+        {'id': 'gimbal', 'name': 'Gimbal', 'timeline': list(_box_tl33)},
+        {
+            'id': 'arm_sub', 'name': 'Arm Sub-Assembly',
+            'components': [
+                {'id': 'link', 'name': 'Link', 'timeline': list(_box_tl33)},
+                {
+                    'id': 'tip_sub', 'name': 'Tip Sub',
+                    'components': [
+                        {'id': 'roller', 'name': 'Roller', 'timeline': list(_box_tl33)},
+                    ],
+                    'instances': [{'id': 'roller_1', 'component': 'roller'}],
+                },
+            ],
+            'instances': [
+                {'id': 'link_1', 'component': 'link'},
+                {'id': 'tip_1', 'component': 'tip_sub', 'position': ['arm_x', 0, 0]},
+            ],
+            'joints': [
+                {'id': 'tip_spin', 'type': 'revolute', 'part1': 'tip_1/roller_1', 'part2': 'link_1',
+                 'origin': ['arm_x', 0, 0], 'axis': 'z',
+                 'limits': {'min': '-swing_max', 'max': 'swing_max', 'rest': '0 deg'}, 'value': 'init_rot'},
+            ],
+        },
+    ],
+    'instances': [
+        {'id': 'base_1', 'component': 'base', 'grounded': True},
+        {'id': 'arm_l', 'component': 'arm_sub', 'position': [0, 0, 'offset_z']},
+        {'id': 'arm_r', 'component': 'arm_sub', 'position': [0, 'arm_x', 'offset_z']},
+        {'id': 'slider_1', 'component': 'slider_blk', 'position': ['arm_x', 0, 0]},
+        {'id': 'rod_1', 'component': 'cyl_rod', 'position': [0, 'arm_x', 0]},
+        {'id': 'pin_1', 'component': 'pin_arm', 'position': ['arm_x', 'arm_x', 0]},
+        {'id': 'plate_1', 'component': 'plate', 'position': [0, 0, 'h']},
+        {'id': 'gimbal_1', 'component': 'gimbal', 'position': [0, 0, 'offset_z']},
+    ],
+    'joints': [
+        {'id': 'j_rigid', 'type': 'rigid', 'part1': 'arm_r', 'part2': 'base_1'},
+        {'id': 'j_rg', 'name': 'Rigid Lock', 'type': 'rigid_group',
+         'parts': ['base_1', 'arm_r', 'arm_l/link_1'], 'include_children': False},
+        {'id': 'j_rg_sub', 'type': 'rigid_group', 'parts': ['arm_r'], 'include_children': True},
+        {'id': 'j_rev', 'type': 'revolute', 'part1': 'arm_l/link_1', 'part2': 'base_1',
+         'origin': [0, 0, 'offset_z'], 'axis': 'y',
+         'limits': {'min': '-30 deg', 'max': 'swing_max', 'rest': '0 deg'}, 'value': '10 deg'},
+        {'id': 'j_slide', 'type': 'slider', 'part1': 'slider_1', 'part2': 'base_1',
+         'origin': ['arm_x', 0, 0], 'axis': 'x',
+         'limits': {'min': '0 mm', 'max': 'stroke', 'rest': '5 mm'}, 'value': '10 mm'},
+        {'id': 'j_cyl', 'type': 'cylindrical', 'part1': 'rod_1', 'part2': 'base_1',
+         'origin': [0, 'arm_x', 0], 'axis': 'z',
+         'rotation_limits': {'min': '-90 deg', 'max': '90 deg'},
+         'slide_limits': {'min': '0 mm', 'max': 'stroke'}, 'rotation': '20 deg', 'slide': '5 mm'},
+        {'id': 'j_pin', 'type': 'pin_slot', 'part1': 'pin_1', 'part2': 'base_1',
+         'origin': ['arm_x', 'arm_x', 0], 'axis': 'z', 'slide_axis': 'x',
+         'rotation_limits': {'min': '-45 deg', 'max': '45 deg'},
+         'slide_limits': {'min': '-10 mm', 'max': '10 mm'}, 'rotation': '5 deg', 'slide': '2 mm'},
+        {'id': 'j_planar', 'type': 'planar', 'part1': 'plate_1', 'part2': 'base_1',
+         'origin': [0, 0, 'h'], 'axis': 'z', 'slide_axis': 'y',
+         'rotation_limits': {'min': '-180 deg', 'max': '180 deg'},
+         'slide_limits': {'min': '-20 mm', 'max': '20 mm'},
+         'slide_limits2': {'min': '-15 mm', 'max': '15 mm'},
+         'rotation': '15 deg', 'slide': '3 mm', 'slide2': '-4 mm'},
+        {'id': 'j_ball', 'type': 'ball', 'part1': 'gimbal_1', 'part2': 'base_1',
+         'origin': [0, 0, 'offset_z'], 'pitch_axis': 'y', 'yaw_axis': 'z',
+         'pitch_limits': {'min': '-25 deg', 'max': '25 deg'},
+         'yaw_limits': {'min': '-35 deg', 'max': '35 deg'},
+         'roll_limits': {'min': '-10 deg', 'max': '10 deg'},
+         'pitch': '5 deg', 'yaw': '-5 deg', 'roll': '2 deg'},
+    ],
+}
+validate(_asm33)
+
+# Validation errors for invalid joints / nested sub-assemblies
+for _bad33, _err33 in [
+    ({'parameters': {}, 'timeline': _box_tl33, 'joints': [{'type': 'rigid', 'part1': 'a', 'part2': 'b'}]},
+     'joints need components'),
+    ({'parameters': {'w': '10 mm', 'h': '5 mm'}, 'timeline': [],
+      'components': [{'id': 'a', 'timeline': _box_tl33, 'instances': [{'component': 'a'}]}]},
+     'instances need components'),
+    ({'parameters': {'w': '10 mm', 'h': '5 mm'}, 'timeline': [],
+      'components': [{'id': 'a', 'timeline': _box_tl33, 'joints': [{'type': 'rigid', 'part1': 'a', 'part2': 'b'}]}]},
+     'joints need components'),
+    ({'parameters': {'w': '10 mm', 'h': '5 mm'}, 'timeline': [],
+      'components': [{'id': 'a', 'timeline': _box_tl33}, {'id': 'b', 'timeline': _box_tl33}],
+      'joints': [{'type': 'hinge', 'part1': 'a', 'part2': 'b'}]},
+     'type must be one of'),
+    ({'parameters': {'w': '10 mm', 'h': '5 mm'}, 'timeline': [],
+      'components': [{'id': 'a', 'timeline': _box_tl33}, {'id': 'b', 'timeline': _box_tl33}],
+      'joints': [{'type': 'rigid', 'part1': 'a', 'part2': 'a'}]},
+     'must be different'),
+    ({'parameters': {'w': '10 mm', 'h': '5 mm'}, 'timeline': [],
+      'components': [{'id': 'a', 'timeline': _box_tl33}, {'id': 'b', 'timeline': _box_tl33}],
+      'joints': [{'type': 'rigid', 'part1': 'a', 'part2': 'missing'}]},
+     'not found'),
+    ({'parameters': {'w': '10 mm', 'h': '5 mm'}, 'timeline': [],
+      'components': [{'id': 'a', 'timeline': _box_tl33}, {'id': 'b', 'timeline': _box_tl33}],
+      'instances': [{'id': 'a1', 'component': 'a'}, {'id': 'a2', 'component': 'a'}],
+      'joints': [{'type': 'rigid', 'part1': 'a', 'part2': 'b'}]},
+     'not found'),
+    ({'parameters': {'w': '10 mm', 'h': '5 mm'}, 'timeline': [],
+      'components': [{'id': 'a', 'timeline': _box_tl33}, {'id': 'b', 'timeline': _box_tl33}],
+      'joints': [{'type': 'pin_slot', 'part1': 'a', 'part2': 'b', 'axis': 'z', 'slide_axis': 'z'}]},
+     'must be perpendicular'),
+    ({'parameters': {'w': '10 mm', 'h': '5 mm'}, 'timeline': [],
+      'components': [{'id': 'a', 'timeline': _box_tl33}, {'id': 'b', 'timeline': _box_tl33}],
+      'joints': [{'type': 'planar', 'part1': 'a', 'part2': 'b', 'axis': 'x', 'slide_axis': 'x'}]},
+     'must be perpendicular'),
+    ({'parameters': {'w': '10 mm', 'h': '5 mm'}, 'timeline': [],
+      'components': [{'id': 'a', 'timeline': _box_tl33}, {'id': 'b', 'timeline': _box_tl33}],
+      'joints': [{'type': 'ball', 'part1': 'a', 'part2': 'b', 'pitch_axis': 'y', 'yaw_axis': 'y'}]},
+     'must be different'),
+    ({'parameters': {'w': '10 mm', 'h': '5 mm'}, 'timeline': [],
+      'components': [{'id': 'a', 'timeline': _box_tl33}],
+      'instances': [{'component': 'a', 'grounded': 'yes'}]},
+     'grounded must be true or false'),
+    ({'parameters': {'w': '10 mm', 'h': '5 mm'}, 'timeline': [],
+      'components': [{'id': 'a', 'timeline': _box_tl33}, {'id': 'b', 'timeline': _box_tl33}],
+      'joints': [{'type': 'revolute', 'part1': 'a', 'part2': 'b', 'limits': {}}]},
+     'at least one of "min"'),
+    ({'parameters': {'w': '10 mm', 'h': '5 mm'}, 'timeline': [],
+      'components': [{'id': 'a', 'timeline': _box_tl33}, {'id': 'b', 'timeline': _box_tl33}],
+      'joints': [{'type': 'rigid_group', 'parts': []}]},
+     'non-empty "parts"'),
+    ({'parameters': {'w': '10 mm', 'h': '5 mm'}, 'timeline': [],
+      'components': [{'id': 'a', 'timeline': _box_tl33}, {'id': 'b', 'timeline': _box_tl33}],
+      'joints': [{'type': 'rigid_group', 'parts': ['a', 'a']}]},
+     'duplicate part'),
+    ({'parameters': {'w': '10 mm', 'h': '5 mm'}, 'timeline': [],
+      'components': [{'id': 'a', 'timeline': _box_tl33}, {'id': 'b', 'timeline': _box_tl33}],
+      'joints': [{'type': 'rigid_group', 'parts': ['a'], 'include_children': True}]},
+     'at least 2 parts'),
+    ({'parameters': {'w': '10 mm', 'h': '5 mm'}, 'timeline': [],
+      'components': [{'id': 'a', 'timeline': _box_tl33}, {'id': 'b', 'timeline': _box_tl33}],
+      'joints': [{'type': 'rigid_group', 'parts': ['a', 'b'], 'include_children': 'yes'}]},
+     'include_children must be true or false'),
+]:
+    try:
+        validate(_bad33)
+    except ValueError as _e:
+        assert _err33 in str(_e), (_err33, str(_e))
+    else:
+        raise AssertionError(f'expected validation error: {_err33}')
+
+# Excessive nesting depth rejected
+_deep33 = {'id': 'leaf', 'timeline': _box_tl33}
+for _lvl in range(dsl_mod.MAX_ASSEMBLY_DEPTH + 2):
+    _deep33 = {'id': f'lvl_{_lvl}', 'components': [_deep33]}
+try:
+    validate({'parameters': {'w': '10 mm', 'h': '5 mm'}, 'timeline': [], 'components': [_deep33]})
+except ValueError as _e:
+    assert 'maximum depth' in str(_e), str(_e)
+else:
+    raise AssertionError('expected max assembly depth error')
+
+# 33b. count_steps, disambiguate_parameters, placement_parameters, expand_shapes across nested sub-assemblies & joints
+assert dsl_mod.count_steps(_asm33) == 8 * 2 + 1 + 9  # 8 leaf timelines (2 steps each) + 1 nested joint + 9 top joints/rigid_groups
+_dis33 = dsl_mod.disambiguate_parameters(_asm33, {'w', 'arm_x'})
+assert 'mech_rig2_w' in _dis33['parameters'] and 'mech_rig2_swing_max' in _dis33['parameters']
+# Nested joint expressions remapped, part refs untouched
+_nested_j33 = _dis33['components'][6]['joints'][0]
+assert _nested_j33['part1'] == 'tip_1/roller_1' and _nested_j33['origin'] == ['mech_rig2_arm_x', 0, 0]
+assert _nested_j33['limits']['max'] == 'mech_rig2_swing_max' and _nested_j33['value'] == 'mech_rig2_init_rot'
+validate(_dis33)
+
+_pp33 = dsl_mod.placement_parameters(_asm33)
+assert {'arm_x', 'offset_z', 'h', 'stroke', 'swing_max', 'init_rot'}.issubset(_pp33), _pp33
+
+# expand_shapes inside nested sub-assembly
+_sh_sub33 = {
+    'parameters': {'w': '30 mm', 't': '6 mm'},
+    'timeline': [],
+    'components': [{
+        'id': 'sub',
+        'components': [{
+            'id': 'plate',
+            'timeline': [
+                {'op': 'sketch', 'id': 's', 'plane': 'xy', 'entities': [
+                    {'type': 'center_rectangle', 'center': [0, 0], 'width': 'w', 'height': 'w'}]},
+                {'op': 'extrude', 'sketch': 's', 'distance': 't', 'mode': 'new_body'},
+                {'op': 'bolt_hole', 'id': 'bh', 'size': 'M3', 'plane': 'xy', 'offset': 't',
+                 'depth': '-t', 'center': [0, 0]},
+            ],
+        }],
+    }],
+}
+_exp_sub33 = dsl_mod.expand_shapes(_sh_sub33)
+assert all(s['op'] != 'bolt_hole' for s in _exp_sub33['components'][0]['components'][0]['timeline'])
+validate(_exp_sub33)
+
+# 33c. Recursive BOM multiplication across nested sub-assemblies
+_bom_nested33 = {
+    'parameters': {'w': '20 mm', 'h': '10 mm'},
+    'timeline': [],
+    'components': [
+        {'id': 'chassis', 'name': 'Chassis', 'material': 'Aluminum', 'timeline': list(_box_tl33)},
+        {
+            'id': 'wheel_assy', 'name': 'Wheel Assembly',
+            'components': [
+                {'id': 'hub', 'name': 'Wheel Hub', 'material': 'PETG', 'timeline': list(_box_tl33)},
+                {'id': 'bearing', 'name': '608 Bearing', 'timeline': list(_box_tl33),
+                 'bom': [{'category': 'Bearings', 'item': '608-2RS', 'whole': True}]},
+            ],
+            'instances': [
+                {'id': 'hub_1', 'component': 'hub'},
+                {'id': 'brg_in', 'component': 'bearing', 'position': [0, 0, 0]},
+                {'id': 'brg_out', 'component': 'bearing', 'position': [0, 0, 'h']},
+            ],
+            'joints': [
+                {'type': 'revolute', 'part1': 'brg_in', 'part2': 'hub_1', 'axis': 'z'},
+            ],
+        },
+        {
+            'id': 'bought_act', 'name': 'Linear Actuator',
+            'bom': [{'category': 'Actuators', 'item': 'Actuator 100mm', 'whole': True}],
+            'components': [
+                {'id': 'act_body', 'name': 'Act Body', 'timeline': list(_box_tl33)},
+                {'id': 'act_rod', 'name': 'Act Rod', 'timeline': list(_box_tl33)},
+            ],
+        },
+    ],
+    'instances': [
+        {'id': 'ch_1', 'component': 'chassis', 'grounded': True},
+        {'id': 'w_fl', 'component': 'wheel_assy', 'position': [100, 50, 0]},
+        {'id': 'w_fr', 'component': 'wheel_assy', 'position': [100, -50, 0]},
+        {'id': 'w_rl', 'component': 'wheel_assy', 'position': [-100, 50, 0]},
+        {'id': 'w_rr', 'component': 'wheel_assy', 'position': [-100, -50, 0]},
+        {'id': 'act_1', 'component': 'bought_act', 'position': [0, 0, 20]},
+    ],
+}
+_rows33 = {r['Item']: (r['Category'], r['Qty']) for r in bom_mod.collect(_bom_nested33)}
+assert _rows33 == {
+    '608-2RS': ('Bearings', 8.0),           # 4 wheels x 2 bearings
+    'Actuator 100mm': ('Actuators', 1.0),   # whole: true suppresses child Made rows
+    'Chassis': ('Made', 1.0),
+    'Wheel Hub': ('Made', 4.0),             # 4 wheels x 1 hub (and no bogus 'Wheel Assembly' Made row!)
+}, _rows33
+
+# 33d. Mock Fusion execute() verifying nested occurrences, linked reuse, grounded, proxies, and all 7 joints
+_j33_recorded = []
+_rg33_recorded = []
+_j33_groups = []
+_j33_tok = [0]
+
+
+def _next_tok33(prefix='t'):
+    _j33_tok[0] += 1
+    return f'{prefix}_{_j33_tok[0]}'
+
+
+class _FakeLimits33:
+    def __init__(self):
+        self.isMinimumValueEnabled = False
+        self.minimumValue = 0.0
+        self.isMaximumValueEnabled = False
+        self.maximumValue = 0.0
+        self.isRestValueEnabled = False
+        self.restValue = 0.0
+
+
+class _FakeMotion33:
+    def __init__(self, kind, args):
+        self.kind = kind
+        self.args = args
+        self.rotationLimits = _FakeLimits33()
+        self.slideLimits = _FakeLimits33()
+        self.primarySlideLimits = _FakeLimits33()
+        self.secondarySlideLimits = _FakeLimits33()
+        self.pitchLimits = _FakeLimits33()
+        self.yawLimits = _FakeLimits33()
+        self.rollLimits = _FakeLimits33()
+        self.rotationValue = None
+        self.slideValue = None
+        self.primarySlideValue = None
+        self.secondarySlideValue = None
+        self.pitchValue = None
+        self.yawValue = None
+        self.rollValue = None
+
+
+class _FakeABJInput33:
+    def __init__(self, occ1, occ2, geom):
+        self.occ1 = occ1
+        self.occ2 = occ2
+        self.geom = geom
+        self.motion = None
+
+    def setAsRigidJointMotion(self):
+        self.motion = _FakeMotion33('rigid', ())
+        return True
+
+    def setAsRevoluteJointMotion(self, *args):
+        self.motion = _FakeMotion33('revolute', args)
+        return True
+
+    def setAsSliderJointMotion(self, *args):
+        self.motion = _FakeMotion33('slider', args)
+        return True
+
+    def setAsCylindricalJointMotion(self, *args):
+        self.motion = _FakeMotion33('cylindrical', args)
+        return True
+
+    def setAsPinSlotJointMotion(self, *args):
+        self.motion = _FakeMotion33('pin_slot', args)
+        return True
+
+    def setAsPlanarJointMotion(self, *args):
+        self.motion = _FakeMotion33('planar', args)
+        return True
+
+    def setAsBallJointMotion(self, *args):
+        self.motion = _FakeMotion33('ball', args)
+        return True
+
+
+class _FakeABJColl33:
+    def __init__(self, owner_comp, tl):
+        self._owner = owner_comp
+        self._tl = tl
+        self._items = []
+
+    @property
+    def count(self):
+        return len(self._items)
+
+    def item(self, i):
+        return self._items[i]
+
+    def createInput(self, occ1, occ2, geom):
+        return _FakeABJInput33(occ1, occ2, geom)
+
+    def add(self, inp):
+        j = _NS(
+            name='',
+            occurrenceOne=inp.occ1,
+            occurrenceTwo=inp.occ2,
+            geometry=inp.geom,
+            jointMotion=inp.motion,
+            owner=self._owner,
+        )
+        self._items.append(j)
+        _j33_recorded.append(j)
+        self._tl.markerPosition += 1
+        return j
+
+
+class _FakeSkPts33:
+    def __init__(self):
+        self.pts = []
+
+    def add(self, pt):
+        sp = _NS(geometry=pt)
+        self.pts.append(sp)
+        return sp
+
+
+class _FakeSketches33:
+    def __init__(self, tl):
+        self._tl = tl
+        self._items = []
+
+    @property
+    def count(self):
+        return len(self._items)
+
+    def item(self, i):
+        return self._items[i]
+
+    def add(self, plane):
+        sk = _NS(
+            name='',
+            sketchPoints=_FakeSkPts33(),
+            originPoint=_NS(geometry=_P(0, 0, 0)),
+            isLightBulbOn=True,
+            isVisible=True,
+            modelToSketchSpace=lambda p: p,
+            sketchCurves=_NS(
+                sketchLines=_NS(
+                    addCenterPointRectangle=lambda c, p: _Coll([
+                        _NS(isConstruction=False, startSketchPoint=_NS(geometry=_P(0, 0, 0)), endSketchPoint=_NS(geometry=_P(1, 0, 0))),
+                        _NS(isConstruction=False, startSketchPoint=_NS(geometry=_P(1, 0, 0)), endSketchPoint=_NS(geometry=_P(1, 1, 0))),
+                    ]),
+                    addByTwoPoints=lambda a, b: _NS(isConstruction=False),
+                ),
+            ),
+            sketchDimensions=_NS(addDistanceDimension=lambda *a: _NS(parameter=_NS(expression=''))),
+            geometricConstraints=_NS(
+                addHorizontal=lambda *a: None, addVertical=lambda *a: None,
+                addMidPoint=lambda *a: None, addCoincident=lambda *a: None,
+                addVerticalPoints=lambda *a: None, addHorizontalPoints=lambda *a: None,
+            ),
+            profiles=_NS(count=1, item=lambda i: _NS()),
+        )
+        self._items.append(sk)
+        self._tl.markerPosition += 1
+        return sk
+
+
+class _FakeOcc33:
+    def __init__(self, comp, matrix, parent_ctx=None):
+        self.component = comp
+        self.transform2 = matrix
+        self.name = comp.name
+        self.isGrounded = False
+        self.entityToken = _next_tok33('occ')
+        self.assemblyContext = parent_ctx
+        self.nativeObject = None if parent_ctx is None else self
+
+    def createForAssemblyContext(self, ctx_occ):
+        p = _FakeOcc33(self.component, self.transform2, parent_ctx=ctx_occ)
+        p.name = self.name
+        p.nativeObject = self
+        return p
+
+
+class _FakeOccColl33:
+    def __init__(self, tl):
+        self._tl = tl
+        self._items = []
+
+    @property
+    def count(self):
+        return len(self._items)
+
+    def item(self, i):
+        return self._items[i]
+
+    def addNewComponent(self, mat):
+        c = _FakeComp33(f'comp_{len(self._items)}', self._tl)
+        o = _FakeOcc33(c, mat)
+        self._items.append(o)
+        self._tl.markerPosition += 1
+        return o
+
+    def addExistingComponent(self, comp, mat):
+        o = _FakeOcc33(comp, mat)
+        self._items.append(o)
+        self._tl.markerPosition += 1
+        return o
+
+
+class _FakeRGColl33:
+    def __init__(self, owner_comp, tl):
+        self._owner = owner_comp
+        self._tl = tl
+        self._items = []
+
+    @property
+    def count(self):
+        return len(self._items)
+
+    def item(self, i):
+        return self._items[i]
+
+    def add(self, occ_coll, include_children):
+        rg = _NS(
+            name='',
+            occurrences=_Coll(list(occ_coll._l)),
+            include_children=include_children,
+            isSuppressed=False,
+            owner=self._owner,
+        )
+        self._items.append(rg)
+        _rg33_recorded.append(rg)
+        self._tl.markerPosition += 1
+        return rg
+
+
+class _FakeComp33:
+    def __init__(self, name, tl):
+        self.name = name
+        self.entityToken = _next_tok33('comp')
+        self.occurrences = _FakeOccColl33(tl)
+        self.sketches = _FakeSketches33(tl)
+        self.asBuiltJoints = _FakeABJColl33(self, tl)
+        self.rigidGroups = _FakeRGColl33(self, tl)
+        self.bRepBodies = _Coll([])
+        self.xYConstructionPlane = _NS(name='XY')
+        self.xZConstructionPlane = _NS(name='XZ')
+        self.yZConstructionPlane = _NS(name='YZ')
+        self.xConstructionAxis = _NS(name='X Axis')
+        self.yConstructionAxis = _NS(name='Y Axis')
+        self.zConstructionAxis = _NS(name='Z Axis')
+        self.features = _NS(
+            extrudeFeatures=_NS(
+                createInput=lambda p, op: _NS(setDistanceExtent=lambda sym, dist: None),
+                add=lambda inp: (setattr(tl, 'markerPosition', tl.markerPosition + 1) or _NS(faces=_Coll([]), bodies=_Coll([]))),
+            )
+        )
+
+
+class _FakeMat33:
+    def __init__(self):
+        self.translation = _P(0, 0, 0)
+        self.rotations = []
+
+    @classmethod
+    def create(cls):
+        return cls()
+
+    def setToRotation(self, a, vec, org):
+        self.rotations.append((a, vec))
+
+    def transformBy(self, other):
+        self.rotations.extend(other.rotations)
+
+
+class _FakeUM33:
+    def __init__(self, params):
+        self._params = params
+
+    def isValidExpression(self, s, u):
+        return bool(str(s).strip())
+
+    def evaluateExpression(self, s, u):
+        ev = bom_mod.Evaluator(self._params)
+        val = ev(s)
+        if u == 'mm':
+            return val / 10.0  # Fusion cm
+        if u == 'deg':
+            return val  # bom.Evaluator already converts 'deg' to radians!
+        return val
+
+
+class _FakeTLGroups33:
+    def add(self, a, b):
+        g = _NS(start=a, end=b, name='', isCollapsed=False)
+        _j33_groups.append(g)
+        return g
+
+
+_tl33 = _NS(markerPosition=0, timelineGroups=_FakeTLGroups33())
+_root33 = _FakeComp33('root', _tl33)
+_up33 = {}
+
+
+class _FakeUPColl33:
+    @property
+    def count(self):
+        return len(_up33)
+
+    def item(self, i):
+        return list(_up33.values())[i]
+
+    def itemByName(self, n):
+        return _up33.get(n)
+
+    def add(self, n, val, u, cmt):
+        p = _NS(name=n, expression=val, unit=u)
+        _up33[n] = p
+        return p
+
+
+_des33 = _NS(
+    designType=0,
+    rootComponent=_root33,
+    timeline=_tl33,
+    unitsManager=_FakeUM33(_asm33['parameters']),
+    userParameters=_FakeUPColl33(),
+)
+
+_saved_adsk33 = {k: sys.modules.get(k) for k in ('adsk', 'adsk.core', 'adsk.fusion')}
+try:
+    _m_core33 = types.ModuleType('adsk.core')
+    _m_core33.Point3D = _NS(create=lambda x, y, z: _P(x, y, z))
+    _m_core33.Vector3D = _NS(create=lambda x, y, z: _P(x, y, z))
+    _m_core33.Matrix3D = _FakeMat33
+    _m_core33.ValueInput = _NS(createByString=lambda s: s)
+    def _make_obj_coll33():
+        c = _NS(_l=[])
+        c.add = lambda x: c._l.append(x)
+        return c
+
+    _m_core33.ObjectCollection = _NS(create=_make_obj_coll33)
+
+    _m_fusion33 = types.ModuleType('adsk.fusion')
+    _m_fusion33.DesignTypes = _NS(ParametricDesignType=0)
+    _m_fusion33.FeatureOperations = _NS(
+        NewBodyFeatureOperation=0, JoinFeatureOperation=1, CutFeatureOperation=2, IntersectFeatureOperation=3,
+    )
+    _m_fusion33.JointDirections = _NS(
+        XAxisJointDirection=0, YAxisJointDirection=1, ZAxisJointDirection=2, CustomJointDirection=3,
+    )
+    _m_fusion33.DimensionOrientations = _NS(
+        AlignedDimensionOrientation=0, HorizontalDimensionOrientation=1, VerticalDimensionOrientation=2,
+    )
+    _m_fusion33.JointGeometry = _NS(createByPoint=lambda sk_pt: _NS(origin=sk_pt.geometry, point=sk_pt))
+
+    _m_adsk33 = types.ModuleType('adsk')
+    _m_adsk33.core = _m_core33
+    _m_adsk33.fusion = _m_fusion33
+    sys.modules['adsk'] = _m_adsk33
+    sys.modules['adsk.core'] = _m_core33
+    sys.modules['adsk.fusion'] = _m_fusion33
+
+    _saved_mat_apply33 = dsl_mod.materials.apply_finish
+    dsl_mod.materials.apply_finish = lambda *a, **k: None
+    try:
+        _exec_res33 = dsl_mod.execute(_des33, _asm33, group_name='VibeShaper')
+    finally:
+        dsl_mod.materials.apply_finish = _saved_mat_apply33
+finally:
+    for _k, _v in _saved_adsk33.items():
+        if _v is None:
+            sys.modules.pop(_k, None)
+        else:
+            sys.modules[_k] = _v
+
+# Verify grounded, linked sub-assembly reuse, hidden joint sketch, timeline groups, and all 7 joint types
+_root_occs33 = {o.name: o for o in _root33.occurrences._items}
+assert _root_occs33['base_1'].isGrounded is True
+assert _root_occs33['arm_l'].isGrounded is False
+assert _root_occs33['arm_l'].component is _root_occs33['arm_r'].component  # linked sub-assembly built once!
+assert len(_root_occs33['arm_l'].component.occurrences._items) == 2       # link_1 + tip_1 inside arm_sub
+assert len(_j33_recorded) == 8  # 1 nested (tip_spin) + 7 top-level joints
+_j_by_name33 = {j.name: j for j in _j33_recorded}
+
+# Nested 2-hop proxy inside arm_sub: tip_1/roller_1
+assert _j_by_name33['tip_spin'].occurrenceOne.name == 'roller_1'
+assert _j_by_name33['tip_spin'].occurrenceOne.assemblyContext.name == 'tip_1'
+assert _j_by_name33['tip_spin'].jointMotion.kind == 'revolute'
+assert abs(_j_by_name33['tip_spin'].jointMotion.rotationValue - math.radians(15.0)) < 1e-6
+assert abs(_j_by_name33['tip_spin'].jointMotion.rotationLimits.maximumValue - math.radians(45.0)) < 1e-6
+assert _j_by_name33['tip_spin'].jointMotion.rotationLimits.isRestValueEnabled is True
+
+# Top-level 7 motion types
+assert _j_by_name33['j_rigid'].geometry is None and _j_by_name33['j_rigid'].jointMotion.kind == 'rigid'
+assert _j_by_name33['j_rev'].occurrenceOne.name == 'link_1'
+assert _j_by_name33['j_rev'].occurrenceOne.assemblyContext.name == 'arm_l'  # proxy in arm_l context!
+assert _j_by_name33['j_rev'].jointMotion.kind == 'revolute' and _j_by_name33['j_rev'].jointMotion.args == (1,)  # Y axis
+assert abs(_j_by_name33['j_rev'].geometry.origin.z - 1.5) < 1e-6  # offset_z = 15 mm = 1.5 cm
+assert _j_by_name33['j_slide'].jointMotion.kind == 'slider' and _j_by_name33['j_slide'].jointMotion.args == (0,)  # X axis
+assert abs(_j_by_name33['j_slide'].jointMotion.slideLimits.maximumValue - 3.0) < 1e-6  # 30 mm = 3.0 cm
+assert abs(_j_by_name33['j_slide'].jointMotion.slideValue - 1.0) < 1e-6                # 10 mm = 1.0 cm
+assert _j_by_name33['j_cyl'].jointMotion.kind == 'cylindrical'
+assert abs(_j_by_name33['j_cyl'].jointMotion.rotationValue - math.radians(20.0)) < 1e-6
+assert abs(_j_by_name33['j_cyl'].jointMotion.slideValue - 0.5) < 1e-6
+assert _j_by_name33['j_pin'].jointMotion.kind == 'pin_slot' and _j_by_name33['j_pin'].jointMotion.args == (2, 0)
+assert _j_by_name33['j_planar'].jointMotion.kind == 'planar'
+assert _j_by_name33['j_planar'].jointMotion.args[0] == 2 and _j_by_name33['j_planar'].jointMotion.args[2].name == 'Y Axis'
+assert abs(_j_by_name33['j_planar'].jointMotion.secondarySlideValue - (-0.4)) < 1e-6
+assert _j_by_name33['j_ball'].jointMotion.kind == 'ball'
+assert _j_by_name33['j_ball'].jointMotion.args[0] == 3 and _j_by_name33['j_ball'].jointMotion.args[2].name == 'Y Axis'
+assert _j_by_name33['j_ball'].jointMotion.args[1] == 3 and _j_by_name33['j_ball'].jointMotion.args[3].name == 'Z Axis'
+assert abs(_j_by_name33['j_ball'].jointMotion.pitchValue - math.radians(5.0)) < 1e-6
+assert abs(_j_by_name33['j_ball'].jointMotion.yawValue - math.radians(-5.0)) < 1e-6
+assert abs(_j_by_name33['j_ball'].jointMotion.rollValue - math.radians(2.0)) < 1e-6
+
+# Hidden helper sketch created once per level with non-rigid joints, rigid groups created, and Joints timeline group created
+assert len(_rg33_recorded) == 2
+assert _rg33_recorded[0].name == 'Rigid Lock' and _rg33_recorded[0].include_children is False
+assert [o.name for o in _rg33_recorded[0].occurrences._items] == ['base_1', 'arm_r', 'link_1']
+assert _rg33_recorded[0].occurrences._items[2].assemblyContext.name == 'arm_l'
+assert _rg33_recorded[1].name == 'j_rg_sub' and _rg33_recorded[1].include_children is True
+assert [o.name for o in _rg33_recorded[1].occurrences._items] == ['arm_r']
+_root_joint_sk33 = [sk for sk in _root33.sketches._items if sk.name == '_vibe_joints']
+assert len(_root_joint_sk33) == 1 and _root_joint_sk33[0].isLightBulbOn is False and _root_joint_sk33[0].isVisible is False
+assert any(g.name == 'VibeShaper / Joints' for g in _j33_groups), [g.name for g in _j33_groups]
+
+# 33e. Deterministic sync_version & import_design for nested sub-assemblies, grounded, and asBuiltJoints
+_s33_lim_rot = _NS(isMinimumValueEnabled=True, minimumValue=math.radians(-60.0),
+                   isMaximumValueEnabled=True, maximumValue=math.radians(60.0),
+                   isRestValueEnabled=False, restValue=0.0)
+_s33_motion_rev = _NS(
+    objectType='adsk::fusion::RevoluteJointMotion',
+    rotationAxis=1, rotationLimits=_s33_lim_rot, rotationValue=math.radians(25.0),
+)
+_s33_motion_rigid = _NS(objectType='adsk::fusion::RigidJointMotion')
+
+_s33_base_comp = _NS(name='Base', entityToken='c_base', occurrences=_Coll([]), sketches=_Coll([]), asBuiltJoints=_Coll([]), bRepBodies=_Coll([]))
+_s33_link_comp = _NS(name='Link', entityToken='c_link', occurrences=_Coll([]), sketches=_Coll([]), asBuiltJoints=_Coll([]), bRepBodies=_Coll([]))
+_s33_link_occ = _NS(name='link_1', entityToken='o_link', component=_s33_link_comp, isGrounded=False,
+                    transform2=_NS(translation=_P(1.5, 0, 0)), objectType='adsk::fusion::Occurrence')
+_s33_sub_comp = _NS(name='Arm Sub', entityToken='c_sub', occurrences=_Coll([_s33_link_occ]), sketches=_Coll([]), asBuiltJoints=_Coll([]), bRepBodies=_Coll([]))
+
+_s33_base_occ = _NS(name='base_1', entityToken='o_base', component=_s33_base_comp, isGrounded=True,
+                    transform2=_NS(translation=_P(0, 0, 0)), objectType='adsk::fusion::Occurrence')
+_s33_sub_occ = _NS(name='arm_1', entityToken='o_sub', component=_s33_sub_comp, isGrounded=False,
+                   transform2=_NS(translation=_P(0, 0, 2.0)), objectType='adsk::fusion::Occurrence')
+_s33_link_proxy = _NS(name='link_1', entityToken='o_link_proxy', component=_s33_link_comp,
+                      assemblyContext=_s33_sub_occ, nativeObject=_s33_link_occ, objectType='adsk::fusion::Occurrence')
+_s33_joint_rev = _NS(
+    name='arm_hinge', isSuppressed=False,
+    occurrenceOne=_s33_link_proxy, occurrenceTwo=_s33_base_occ,
+    geometry=_NS(origin=_P(0, 0, 2.0)), jointMotion=_s33_motion_rev,
+)
+_s33_joint_sk_helper = _NS(name='_vibe_joints', entityToken='sk_vibe_j', objectType='adsk::fusion::Sketch', parentComponent=_s33_base_comp)
+_s33_rg = _NS(
+    name='Frame Lock', isSuppressed=False,
+    occurrences=_Coll([_s33_base_occ, _s33_sub_occ]),
+)
+_s33_root_comp = _NS(
+    name='root', entityToken='c_root',
+    occurrences=_Coll([_s33_base_occ, _s33_sub_occ]),
+    sketches=_Coll([_s33_joint_sk_helper]),
+    asBuiltJoints=_Coll([_s33_joint_rev]),
+    rigidGroups=_Coll([_s33_rg]),
+    bRepBodies=_Coll([]),
+)
+_s33_tl_helper = _NS(isGroup=False, isSuppressed=False, isRolledBack=False, parentGroup=None, entity=_s33_joint_sk_helper, index=0)
+_s33_des = _NS(
+    rootComponent=_s33_root_comp,
+    userParameters=_Coll([]),
+    timeline=_NS(count=1, item=lambda i: _s33_tl_helper, timelineGroups=_Coll([])),
+    findEntityByToken=lambda tok: {'o_base': _s33_base_occ, 'o_sub': _s33_sub_occ}.get(tok) and [{'o_base': _s33_base_occ, 'o_sub': _s33_sub_occ}[tok]] or [],
+)
+
+_s33_ver = {
+    'group_name': '',
+    'occurrences': ['o_base', 'o_sub'],
+    'dsl': {
+        'name': 'sync_assy',
+        'parameters': {'w': '20 mm', 'h': '10 mm'},
+        'timeline': [],
+        'components': [
+            {'id': 'base', 'name': 'Base', 'timeline': list(_box_tl33)},
+            {'id': 'arm_sub', 'name': 'Arm Sub', 'components': [
+                {'id': 'link', 'name': 'Link', 'timeline': list(_box_tl33)},
+            ], 'instances': [{'id': 'link_1', 'component': 'link', 'position': [0, 0, 0]}]},
+        ],
+        'instances': [
+            {'id': 'base_1', 'component': 'base', 'position': [0, 0, 0]},  # grounded toggled in Fusion!
+            {'id': 'arm_1', 'component': 'arm_sub', 'position': [0, 0, '20 mm']},
+        ],
+        'joints': [
+            {'id': 'arm_hinge', 'type': 'revolute', 'part1': 'arm_1/link_1', 'part2': 'base_1',
+             'origin': [0, 0, '20 mm'], 'axis': 'y', 'limits': {'min': '-30 deg', 'max': '30 deg'}, 'value': '0 deg'},
+        ],
+    },
+}
+_s33_res = dsl_mod.sync_version(_s33_des, _s33_ver)
+assert _s33_res['changed'] is True
+assert _s33_ver['dsl']['instances'][0].get('grounded') is True                # grounded synced!
+assert _s33_ver['dsl']['components'][1]['instances'][0]['position'] == ['15 mm', 0, 0]  # nested move synced!
+assert _s33_ver['dsl']['joints'][0]['limits'] == {'min': '-60 deg', 'max': '60 deg'}    # joint limits synced!
+assert _s33_ver['dsl']['joints'][0]['value'] == '25 deg'                                # joint value synced!
+assert len(_s33_ver['dsl']['components'][0]['timeline']) == 2                           # _vibe_joints helper ignored!
+
+# import_design with nested sub-assembly, grounded instance, and proxy asBuiltJoint
+_imp33_sk_base = _NS(
+    name='b_sk', entityToken='imp_sk_b', objectType='adsk::fusion::Sketch', parentComponent=_s33_base_comp,
+    is3D=False, referencePlane=_NS(name='XY'),
+    sketchCurves=_NS(sketchCircles=_Coll([_NS(centerSketchPoint=_NS(geometry=_P(0, 0, 0)), radius=1.0)])),
+    sketchDimensions=_Coll([]),
+)
+_imp33_ext_base = _NS(
+    name='b_ext', entityToken='imp_ext_b', objectType='adsk::fusion::ExtrudeFeature', parentComponent=_s33_base_comp,
+    operation=3, extentOne=_NS(distance=_NS(expression='10 mm', value=1.0)),
+    profileOrFace=_NS(parentSketch=_imp33_sk_base),
+)
+_imp33_sk_link = _NS(
+    name='l_sk', entityToken='imp_sk_l', objectType='adsk::fusion::Sketch', parentComponent=_s33_link_comp,
+    is3D=False, referencePlane=_NS(name='XY'),
+    sketchCurves=_NS(sketchCircles=_Coll([_NS(centerSketchPoint=_NS(geometry=_P(0, 0, 0)), radius=0.5)])),
+    sketchDimensions=_Coll([]),
+)
+_imp33_ext_link = _NS(
+    name='l_ext', entityToken='imp_ext_l', objectType='adsk::fusion::ExtrudeFeature', parentComponent=_s33_link_comp,
+    operation=3, extentOne=_NS(distance=_NS(expression='25 mm', value=2.5)),
+    profileOrFace=_NS(parentSketch=_imp33_sk_link),
+)
+_imp33_tl_items = [
+    _NS(isGroup=False, isSuppressed=False, isRolledBack=False, parentGroup=None, entity=e, index=i)
+    for i, e in enumerate([_imp33_sk_base, _imp33_ext_base, _imp33_sk_link, _imp33_ext_link, _s33_joint_sk_helper])
+]
+_imp33_des = _NS(
+    parentDocument=_NS(name='Imported Mech'),
+    rootComponent=_s33_root_comp,
+    userParameters=_Coll([]),
+    timeline=_Coll(_imp33_tl_items),
+)
+_imp33_res = dsl_mod.import_design(_imp33_des)
+_imp33_d = _imp33_res['dsl']
+validate(_imp33_d)
+assert len(_imp33_d['components']) == 2
+assert _imp33_d['components'][1]['components'][0]['id'] == 'link'
+assert _imp33_d['instances'][0].get('grounded') is True
+assert len(_imp33_d['joints']) == 2
+assert _imp33_d['joints'][0]['type'] == 'revolute'
+assert _imp33_d['joints'][0]['part1'] == 'arm_1/link_1' and _imp33_d['joints'][0]['part2'] == 'base_1'
+assert _imp33_d['joints'][0]['axis'] == 'y'
+assert _imp33_d['joints'][0]['limits'] == {'min': '-60 deg', 'max': '60 deg'}
+assert _imp33_d['joints'][0]['value'] == '25 deg'
+assert _imp33_d['joints'][1] == {
+    'type': 'rigid_group', 'parts': ['base_1', 'arm_1'], 'id': 'frame_lock', 'name': 'Frame Lock',
+}, _imp33_d['joints'][1]
+
+# 33f. Open/Closed plugin-neutrality guard: core files know no concrete feature ops or joint types
+import joints as _joints_mod
+
+assert len(_joints_mod.get_all_joints()) == 8
+assert all(j.type in dsl_mod.JSON_SCHEMA['properties']['joints']['items']['properties']['type']['enum']
+           for j in _joints_mod.get_all_joints())
+assert all(f'"{j.type}"' in dsl_mod.joints_prompt() for j in _joints_mod.get_all_joints())
+
+_oc_files = {name: (here / name).read_text(encoding='utf-8')
+             for name in ('dsl.py', 'sync.py', 'VibeShaper.py', 'bom.py')}
+for _cf, _csrc in _oc_files.items():
+    for _jp in _joints_mod.get_all_joints():
+        assert not _re.search(rf"""['"]{_re.escape(_jp.type)}['"]""", _csrc), (
+            f'{_cf} hardcodes joint plugin type {_jp.type!r}'
+        )
+    for _fp in _spec_feats.get_all_features():
+        if _fp.op in ('sketch', 'appearance'):
+            # 'sketch' appears in generic sketch-plane helpers; 'appearance' is Fusion's BRepBody.appearance property
+            continue
+        assert not _re.search(rf"""['"]{_re.escape(_fp.op)}['"]""", _csrc), (
+            f'{_cf} hardcodes feature plugin op {_fp.op!r}'
+        )
+
+# Custom joint plugin dynamically extends schema, validation, and prompt without editing core
+class _DummyJoint33(_joints_mod.BaseJoint):
+    type = 'zz_custom_joint'
+    name = 'Custom Joint'
+    order = 999
+    expr_keys = ('origin', 'custom_span')
+    prompt = '"zz_custom_joint": test plugin.'
+    schema = {'custom_span': _joints_mod.JS_LEN}
+
+    def execute(self, spec, ctx):
+        pass
+
+
+_joints_mod.register_joint(_DummyJoint33())
+try:
+    assert 'zz_custom_joint' in dsl_mod.JSON_SCHEMA['properties']['joints']['items']['properties']['type']['enum']
+    assert 'custom_span' in dsl_mod.JSON_SCHEMA['properties']['joints']['items']['properties']
+    assert '"zz_custom_joint"' in dsl_mod.joints_prompt()
+    validate({
+        'parameters': {'w': '10 mm', 'h': '5 mm', 'sp': '12 mm'},
+        'timeline': [],
+        'components': [{'id': 'a', 'timeline': _box_tl33}, {'id': 'b', 'timeline': _box_tl33}],
+        'joints': [{'type': 'zz_custom_joint', 'part1': 'a', 'part2': 'b', 'custom_span': 'sp'}],
+    })
+    assert 'sp' in dsl_mod.placement_parameters({
+        'parameters': {'w': '10 mm', 'h': '5 mm', 'sp': '12 mm'},
+        'timeline': [],
+        'components': [{'id': 'a', 'timeline': _box_tl33}, {'id': 'b', 'timeline': _box_tl33}],
+        'joints': [{'type': 'zz_custom_joint', 'part1': 'a', 'part2': 'b', 'custom_span': 'sp'}],
+    })
+finally:
+    _joints_mod.unregister_joint('zz_custom_joint')
+assert 'zz_custom_joint' not in dsl_mod.JSON_SCHEMA['properties']['joints']['items']['properties']['type']['enum']
+
+# ---------------------------------------------------------------------------
+# 34. Modular file "include" sub-components (nested, parameter overrides, BOM, MCP path/base_dir)
+# ---------------------------------------------------------------------------
+with tempfile.TemporaryDirectory(prefix='vibeshaper-inc-') as _inc_tmp:
+    _inc_root = pathlib.Path(_inc_tmp)
+    (_inc_root / 'parts').mkdir()
+    (_inc_root / 'sub').mkdir()
+
+    # Leaf part: bearing.json (uses generic param names 'od', 'id_dia', 'w')
+    _brg_path = _inc_root / 'parts' / 'bearing.json'
+    _brg_path.write_text(json.dumps({
+        'name': '608 Bearing',
+        'parameters': {'od': '22 mm', 'id_dia': '8 mm', 'w': '7 mm'},
+        'bom': [{'category': 'Bearings', 'item': '608-2RS', 'whole': True}],
+        'timeline': [
+            {'op': 'sketch', 'id': 's', 'plane': 'xy', 'entities': [
+                {'type': 'circle', 'center': [0, 0], 'diameter': 'od'}]},
+            {'op': 'extrude', 'sketch': 's', 'distance': 'w', 'mode': 'new_body'},
+        ],
+    }), encoding='utf-8')
+
+    # Nested sub-assembly: sub/wheel.json includes ../parts/bearing.json twice via instances + revolute joint
+    _whl_path = _inc_root / 'sub' / 'wheel.json'
+    _whl_path.write_text(json.dumps({
+        'name': 'Wheel Assembly',
+        'parameters': {'tire_od': '60 mm', 'bore_dia': '8 mm', 'bore_r': 'bore_dia / 2', 'hub_w': '20 mm'},
+        'timeline': [],
+        'components': [
+            {
+                'id': 'hub', 'name': 'Wheel Hub', 'material': 'PETG',
+                'timeline': [
+                    {'op': 'sketch', 'id': 'h_sk', 'plane': 'xy', 'entities': [
+                        {'type': 'circle', 'center': [0, 0], 'diameter': 'tire_od'}]},
+                    {'op': 'extrude', 'sketch': 'h_sk', 'distance': 'hub_w', 'mode': 'new_body'},
+                ],
+            },
+            {
+                'id': 'brg', 'include': '../parts/bearing.json',
+                'parameters': {'id_dia': 'bore_dia'},
+            },
+        ],
+        'instances': [
+            {'id': 'hub_1', 'component': 'hub'},
+            {'id': 'brg_in', 'component': 'brg', 'position': [0, 0, 0]},
+            {'id': 'brg_out', 'component': 'brg', 'position': [0, 0, 'hub_w - brg_w']},
+        ],
+        'joints': [
+            {'id': 'spin_in', 'type': 'revolute', 'part1': 'brg_in', 'part2': 'hub_1', 'axis': 'z'},
+        ],
+    }), encoding='utf-8')
+
+    # Root assembly: main.json includes sub/wheel.json TWICE under different ids with different overrides!
+    _main_path = _inc_root / 'main.json'
+    _main_raw = {
+        'name': 'rover',
+        'parameters': {'axle_dia': '10 mm', 'track_w': '200 mm'},
+        'timeline': [],
+        'components': [
+            {
+                'id': 'chassis', 'name': 'Chassis', 'material': 'Aluminum',
+                'timeline': [
+                    {'op': 'sketch', 'id': 'c_sk', 'plane': 'xy', 'entities': [
+                        {'type': 'center_rectangle', 'center': [0, 0], 'width': 'track_w', 'height': '100 mm'}]},
+                    {'op': 'extrude', 'sketch': 'c_sk', 'distance': '10 mm', 'mode': 'new_body'},
+                ],
+            },
+            {
+                'id': 'front_wheel', 'include': './sub/wheel.json',
+                'parameters': {'tire_od': '70 mm', 'bore_dia': 'axle_dia'},
+                'color': 'matte black',
+                'bom': [{'category': 'Hardware', 'item': 'M10 Axle Nut', 'qty': 1}],
+            },
+            {
+                'id': 'rear_wheel', 'include': './sub/wheel.json',
+                'parameters': {'tire_od': '95 mm', 'bore_dia': 'axle_dia'},
+                'name': 'Rear Drive Wheel',
+            },
+        ],
+        'instances': [
+            {'id': 'chassis_1', 'component': 'chassis', 'grounded': True},
+            {'id': 'fw_l', 'component': 'front_wheel', 'position': ['track_w / 2', 40, 0]},
+            {'id': 'fw_r', 'component': 'front_wheel', 'position': ['-track_w / 2', 40, 0]},
+            {'id': 'rw_l', 'component': 'rear_wheel', 'position': ['track_w / 2', -40, 0]},
+            {'id': 'rw_r', 'component': 'rear_wheel', 'position': ['-track_w / 2', -40, 0]},
+        ],
+        'joints': [
+            {'id': 'j_fw_l', 'type': 'revolute', 'part1': 'fw_l/hub_1', 'part2': 'chassis_1',
+             'origin': ['track_w / 2', 40, 0], 'axis': 'x'},
+        ],
+    }
+    _main_path.write_text(json.dumps(_main_raw), encoding='utf-8')
+
+    # 34a/b. dsl.load resolves nested includes, namespaces params without collisions, applies parent overrides
+    _resolved34 = dsl_mod.load(_main_path)
+    validate(_resolved34)
+    _p34 = _resolved34['parameters']
+    assert _p34['axle_dia'] == '10 mm'
+    assert _p34['front_wheel_tire_od'] == '70 mm' and _p34['rear_wheel_tire_od'] == '95 mm'
+    assert _p34['front_wheel_bore_dia'] == 'axle_dia' and _p34['rear_wheel_bore_dia'] == 'axle_dia'
+    assert _p34['front_wheel_bore_r'] == 'front_wheel_bore_dia / 2'
+    assert _p34['front_wheel_brg_id_dia'] == 'front_wheel_bore_dia'
+    # Topological ordering: axle_dia precedes front_wheel_bore_dia which precedes front_wheel_bore_r
+    _pkeys34 = list(_p34.keys())
+    assert _pkeys34.index('axle_dia') < _pkeys34.index('front_wheel_bore_dia') < _pkeys34.index('front_wheel_bore_r')
+    # Evaluator computes exact overridden values
+    _ev34 = bom_mod.Evaluator(_p34)
+    assert abs(_ev34('front_wheel_bore_r') - 5.0) < 1e-6
+    assert abs(_ev34('front_wheel_brg_id_dia') - 10.0) < 1e-6
+    # Metadata overrides preserved
+    assert _resolved34['components'][1]['color'] == 'matte black'
+    assert _resolved34['components'][2]['name'] == 'Rear Drive Wheel'
+    # Step ids inside included timelines were NOT corrupted by parameter remapping
+    assert _resolved34['components'][1]['components'][0]['timeline'][0]['id'] == 'h_sk'
+
+    # 34c. Recursive BOM multiplication across nested includes + bom.main CLI
+    _bom34 = {r['Item']: (r['Category'], r['Qty']) for r in bom_mod.collect(_main_raw, base_dir=_inc_root)}
+    assert _bom34 == {
+        '608-2RS': ('Bearings', 8.0),         # (2 front + 2 rear) x 2 bearings each
+        'M10 Axle Nut': ('Hardware', 2.0),    # 2 front wheels x 1 nut
+        'Chassis': ('Made', 1.0),
+        'Wheel Hub': ('Made', 4.0),           # 2 front + 2 rear hubs
+    }, _bom34
+    _csv34 = _inc_root / 'bom.csv'
+    assert bom_mod.main(['bom.py', str(_main_path), str(_csv34)]) == 0
+    assert '608-2RS' in _csv34.read_text(encoding='utf-8')
+
+    # 34d. Include error cases
+    _cyc_a = _inc_root / 'cyc_a.json'
+    _cyc_b = _inc_root / 'cyc_b.json'
+    _cyc_a.write_text(json.dumps({'parameters': {}, 'timeline': [], 'components': [{'id': 'b', 'include': 'cyc_b.json'}]}), encoding='utf-8')
+    _cyc_b.write_text(json.dumps({'parameters': {}, 'timeline': [], 'components': [{'id': 'a', 'include': 'cyc_a.json'}]}), encoding='utf-8')
+    for _bad_fn34, _bmsg34 in [
+        (lambda: dsl_mod.load(_cyc_a), 'circular include'),
+        (lambda: dsl_mod.validate(_main_raw), 'requires base_dir'),
+        (lambda: dsl_mod.validate({'parameters': {}, 'timeline': [], 'components': [{'id': 'x', 'include': 'nope.json'}]}, base_dir=_inc_root), 'not found'),
+        (lambda: dsl_mod.validate({'parameters': {}, 'timeline': [], 'components': [{'id': 'x', 'include': './parts/bearing.json', 'parameters': {'bogus': '1 mm'}}]}, base_dir=_inc_root), 'unknown parameter'),
+        (lambda: dsl_mod.validate({'parameters': {}, 'timeline': [], 'components': [{'id': 'x', 'include': './parts/bearing.json', 'timeline': _box_tl33}]}, base_dir=_inc_root), 'cannot combine "include"'),
+    ]:
+        try:
+            _bad_fn34()
+        except ValueError as _e:
+            assert _bmsg34 in str(_e), (_bmsg34, str(_e))
+        else:
+            raise AssertionError(f'expected include error: {_bmsg34}')
+
+    # 34e. MCP validate_dsl(path=...) / validate_dsl(dsl=..., base_dir=...) / build_dsl(path=...)
+    _v_path34 = _svc_host.validate_dsl(path=str(_main_path))
+    assert _v_path34['valid'] is True and _v_path34['steps'] == dsl_mod.count_steps(_resolved34), _v_path34
+    _v_dir34 = _svc_host.validate_dsl(_main_raw, base_dir=str(_inc_root))
+    assert _v_dir34['valid'] is True and _v_dir34['parameters'] == len(_p34), _v_dir34
+
+    # Offline MCP stdio fallback host also supports path + base_dir
+    _off_host34 = mcp_mod._make_offline_host('http://127.0.0.1:0/mcp')
+    _ov34 = _off_host34.validate_dsl(path=str(_main_path))
+    assert _ov34['valid'] is True and _ov34['bom_rows'] == 4, _ov34
+
+    # Live service host build_dsl(path=...) and Insert VibeShaper Design (_insert_dsl_file) resolve relative includes
+    _b34_res = _call_on_bg(lambda: _svc_host.build_dsl(path=str(_brg_path), new_chat=True))
+    assert _b34_res.get('ok') is True, _b34_res
+    _ins34_before = len(e2e._store().chats)
+    e2e._insert_dsl_file(str(_main_path))
+    assert len(e2e._store().chats) == _ins34_before + 1
+    _ins34_chat = e2e._store().active()
+    assert _ins34_chat.turns and json.loads(_ins34_chat.turns[0]['text'])['parameters']['front_wheel_tire_od'] == '70 mm'
+
+    # Disambiguating parameters when design name has spaces/hyphens/leading digits produces valid Fusion param names
+    _sp_dis34 = dsl_mod.disambiguate_parameters(
+        {'name': '123 Kinematic Test-Rig', 'parameters': {'base_w': '10 mm'}, 'timeline': _box_tl33},
+        {'base_w'},
+    )
+    assert all(dsl_mod.NAME_RE.match(k) for k in _sp_dis34['parameters']), _sp_dis34['parameters']
+
+    # Regression: sync_version on nested sub-assembly with shared group pool does NOT leak sibling features
+    # and preserves symbolic parameter names on unchanged joint limits!
+    _reg_c1 = _NS(name='Link', entityToken='rc_1', occurrences=_Coll([]), sketches=_Coll([]), asBuiltJoints=_Coll([]), bRepBodies=_Coll([]))
+    _reg_c2 = _NS(name='Wheel', entityToken='rc_2', occurrences=_Coll([]), sketches=_Coll([]), asBuiltJoints=_Coll([]), bRepBodies=_Coll([]))
+    _reg_o1 = _NS(name='link_1', entityToken='ro_1', component=_reg_c1, isGrounded=False, transform2=_NS(translation=_P(0, 0, 0)), objectType='adsk::fusion::Occurrence')
+    _reg_o2 = _NS(name='wheel_1', entityToken='ro_2', component=_reg_c2, isGrounded=False, transform2=_NS(translation=_P(0, 0, 0)), objectType='adsk::fusion::Occurrence')
+    _reg_sub = _NS(name='Arm Sub', entityToken='rc_sub', occurrences=_Coll([_reg_o1, _reg_o2]), sketches=_Coll([]), asBuiltJoints=_Coll([]), bRepBodies=_Coll([]))
+    _reg_sub_o = _NS(name='arm_1', entityToken='ro_sub', component=_reg_sub, isGrounded=False, transform2=_NS(translation=_P(0, 0, 0)), objectType='adsk::fusion::Occurrence')
+    _reg_base = _NS(name='Base', entityToken='rc_base', occurrences=_Coll([]), sketches=_Coll([]), asBuiltJoints=_Coll([]), bRepBodies=_Coll([]))
+    _reg_base_o = _NS(name='base_1', entityToken='ro_base', component=_reg_base, isGrounded=True, transform2=_NS(translation=_P(0, 0, 0)), objectType='adsk::fusion::Occurrence')
+    _reg_sk2 = _NS(name='w_sk', entityToken='rsk_2', objectType='adsk::fusion::Sketch', parentComponent=_reg_c2,
+                   is3D=False, referencePlane=_NS(name='XY'),
+                   sketchCurves=_NS(sketchCircles=_Coll([_NS(centerSketchPoint=_NS(geometry=_P(0, 0, 0)), radius=1.0)])),
+                   sketchDimensions=_Coll([]))
+    _reg_ext2 = _NS(name='w_ext', entityToken='rext_2', objectType='adsk::fusion::ExtrudeFeature', parentComponent=_reg_c2,
+                    operation=3, extentOne=_NS(distance=_NS(expression='10 mm', value=1.0)),
+                    profileOrFace=_NS(parentSketch=_reg_sk2))
+    _reg_lim = _NS(isMinimumValueEnabled=True, minimumValue=0.0, isMaximumValueEnabled=True, maximumValue=6.0, isRestValueEnabled=False, restValue=0.0)
+    _reg_slide = _NS(name='s1', isSuppressed=False, occurrenceOne=_reg_sub_o, occurrenceTwo=_reg_base_o,
+                     jointMotion=_NS(objectType='adsk::fusion::SliderJointMotion', slideDirection=0, slideLimits=_reg_lim, slideValue=0.0))
+    _reg_root = _NS(name='root', entityToken='rc_root', occurrences=_Coll([_reg_base_o, _reg_sub_o]),
+                    sketches=_Coll([]), asBuiltJoints=_Coll([_reg_slide]), bRepBodies=_Coll([]))
+    _reg_grp_items = [
+        _NS(isGroup=False, isSuppressed=False, isRolledBack=False, parentGroup=_NS(name='VS / Arm Sub'), entity=_reg_sk2, index=0),
+        _NS(isGroup=False, isSuppressed=False, isRolledBack=False, parentGroup=_NS(name='VS / Arm Sub'), entity=_reg_ext2, index=1),
+    ]
+    _reg_grp = _NS(name='VS / Arm Sub', count=2, item=lambda i: _reg_grp_items[i], index=1)
+    _reg_des = _NS(rootComponent=_reg_root, userParameters=_Coll([]),
+                   timeline=_NS(count=2, item=lambda i: _reg_grp_items[i], timelineGroups=_Coll([_reg_grp])),
+                   findEntityByToken=lambda tok: {'ro_base': [_reg_base_o], 'ro_sub': [_reg_sub_o]}.get(tok, []))
+    _reg_ver = {
+        'group_name': 'VS', 'occurrences': ['ro_base', 'ro_sub'],
+        'dsl': {
+            'name': 'reg_sync', 'parameters': {'w': '20 mm', 'h': '10 mm', 'stroke': '60 mm'}, 'timeline': [],
+            'components': [
+                {'id': 'base', 'name': 'Base', 'timeline': list(_box_tl33)},
+                {'id': 'arm_sub', 'name': 'Arm Sub', 'components': [
+                    {'id': 'link', 'name': 'Link', 'timeline': list(_box_tl33)},
+                    {'id': 'wheel', 'name': 'Wheel', 'timeline': [
+                        {'op': 'sketch', 'id': 'w_sk', 'plane': 'xy', 'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': 'w'}]},
+                        {'op': 'extrude', 'sketch': 'w_sk', 'distance': 'h', 'mode': 'new_body'},
+                    ]},
+                ], 'instances': [{'id': 'link_1', 'component': 'link'}, {'id': 'wheel_1', 'component': 'wheel'}]},
+            ],
+            'instances': [{'id': 'base_1', 'component': 'base', 'grounded': True}, {'id': 'arm_1', 'component': 'arm_sub'}],
+            'joints': [{'id': 's1', 'type': 'slider', 'part1': 'arm_1', 'part2': 'base_1', 'axis': 'x',
+                        'limits': {'min': '0 mm', 'max': 'stroke'}}],
+        },
+    }
+    _reg_sres = dsl_mod.sync_version(_reg_des, _reg_ver)
+    assert _reg_sres['added_steps'] == 0, _reg_sres                                 # Wheel's steps did NOT leak into Link!
+    assert _reg_ver['dsl']['joints'][0]['limits']['max'] == 'stroke', _reg_ver      # Symbolic parameter name preserved!
+
+# ---------------------------------------------------------------------------
+# 35. 4-Tier Incremental Delta Builder (Open/Closed feature update_step + per-component + suffix + fallback)
+# ---------------------------------------------------------------------------
+import copy
+_d35_log = {'creates': [], 'deletes': [], 'finishes': [], 'param_edits': []}
+_d35_tok_seq = [0]
+_d35_ent_reg = {}
+
+
+def _d35_tok(kind):
+    _d35_tok_seq[0] += 1
+    return f'd35_{kind}_{_d35_tok_seq[0]}'
+
+
+class _D35Param:
+    def __init__(self, name, expr, unit='mm'):
+        self.name = name
+        self._expr = expr
+        self.unit = unit
+        self.deleted = False
+
+    @property
+    def expression(self):
+        return self._expr
+
+    @expression.setter
+    def expression(self, v):
+        self._expr = v
+        _d35_log['param_edits'].append((self.name, v))
+
+    def deleteMe(self):
+        self.deleted = True
+        return True
+
+
+class _D35Ent:
+    def __init__(self, kind, owner, **kw):
+        self.kind = kind
+        self.owner = owner
+        self.entityToken = _d35_tok(kind)
+        self.isValid = True
+        self.name = kw.pop('name', kind)
+        for k, v in kw.items():
+            setattr(self, k, v)
+        _d35_ent_reg[self.entityToken] = self
+        _d35_log['creates'].append((owner, kind, self.entityToken))
+
+    def deleteMe(self):
+        self.isValid = False
+        _d35_ent_reg.pop(self.entityToken, None)
+        _d35_log['deletes'].append((self.owner, self.kind, self.entityToken))
+        return True
+
+
+class _D35TLGroup:
+    def __init__(self, tl, items, name=''):
+        self._tl = tl
+        self._items = list(items)
+        self.name = name
+        self.isCollapsed = False
+        self.isValid = True
+
+    @property
+    def count(self):
+        return len(self._items)
+
+    def item(self, i):
+        return self._items[i]
+
+    def deleteMe(self, delete_contents=False):
+        if delete_contents:
+            for it in reversed(self._items):
+                if getattr(it, 'entity', None) is not None and it.entity.isValid:
+                    it.entity.deleteMe()
+        self.isCollapsed = False
+        self.isValid = False
+        if self in self._tl._groups:
+            self._tl._groups.remove(self)
+        self._tl._reindex()
+        return True
+
+
+class _D35TLGroups:
+    def __init__(self, tl):
+        self._tl = tl
+
+    @property
+    def count(self):
+        return len(self._tl._groups)
+
+    def item(self, i):
+        return self._tl._groups[i]
+
+    def add(self, a, b):
+        if a < 0 or b < a or b >= len(self._tl._items):
+            raise RuntimeError('invalid group range')
+        items = self._tl._items[a:b + 1]
+        for g0 in self._tl._groups:
+            if any(it in g0._items for it in items):
+                raise RuntimeError('cannot nest timeline groups')
+        g = _D35TLGroup(self._tl, items)
+        self._tl._groups.append(g)
+        self._tl._reindex()
+        return g
+
+
+class _D35Timeline:
+    def __init__(self):
+        self._items = []
+        self._groups = []
+        self._marker = 0
+        self.timelineGroups = _D35TLGroups(self)
+
+    def _reindex(self):
+        collapsed_items = {id(it) for g in self._groups if getattr(g, 'isCollapsed', False) for it in g._items}
+        for idx, it in enumerate(self._items):
+            it.index = -1 if id(it) in collapsed_items else idx
+
+    @property
+    def count(self):
+        return len(self._items)
+
+    @property
+    def markerPosition(self):
+        return self._marker
+
+    @markerPosition.setter
+    def markerPosition(self, pos):
+        self._marker = max(0, min(int(pos), len(self._items)))
+
+    def item(self, i):
+        return self._items[i]
+
+    def append(self, ent):
+        pos = min(self._marker, len(self._items))
+        self._items.insert(pos, _NS(entity=ent, index=pos, isGroup=False))
+        self._marker = pos + 1
+        self._reindex()
+
+    def moveToEnd(self):
+        self._marker = len(self._items)
+
+
+class _D35Occ(_D35Ent):
+    def __init__(self, owner, comp, matrix):
+        super().__init__('Occurrence', owner, component=comp, transform2=matrix, isGrounded=False, name=comp.name)
+        self.assemblyContext = None
+        self.nativeObject = None
+
+    def createForAssemblyContext(self, ctx_occ):
+        p = _NS(component=self.component, transform2=self.transform2, name=self.name,
+                entityToken=self.entityToken, assemblyContext=ctx_occ, nativeObject=self)
+        return p
+
+
+class _D35Comp(_D35Ent):
+    def __init__(self, name, tl):
+        super().__init__('Component', name, name=name)
+        self._tl = tl
+        self._sks = []
+        self._occs = []
+        self._abjs = []
+        self._rgs = []
+        self._bodies = []
+        self.bRepBodies = _NS(count=0, item=lambda i: self._bodies[i])
+        self.xYConstructionPlane = _NS(name='XY')
+        self.xZConstructionPlane = _NS(name='XZ')
+        self.yZConstructionPlane = _NS(name='YZ')
+        self.xConstructionAxis = _NS(name='X Axis')
+        self.yConstructionAxis = _NS(name='Y Axis')
+        self.zConstructionAxis = _NS(name='Z Axis')
+        self.sketches = _NS(count=0, add=self._add_sketch, item=lambda i: self._sks[i])
+        self.occurrences = _NS(
+            count=0, item=lambda i: self._occs[i],
+            addNewComponent=self._add_new_occ, addExistingComponent=self._add_existing_occ,
+        )
+        self.asBuiltJoints = _NS(
+            count=0, item=lambda i: self._abjs[i],
+            createInput=lambda o1, o2, g: _FakeABJInput33(o1, o2, g),
+            add=self._add_abj,
+        )
+        self.rigidGroups = _NS(count=0, item=lambda i: self._rgs[i], add=self._add_rg)
+        self.features = _NS(
+            extrudeFeatures=_NS(
+                createInput=lambda p, op: _NS(dist='10 mm', setDistanceExtent=lambda sym, d: setattr(p, '_d', d) or None),
+                add=self._add_extrude,
+            ),
+            filletFeatures=_NS(
+                createInput=lambda: _NS(_rad='2 mm', addConstantRadiusEdgeSet=lambda c, r, t: None),
+                add=self._add_fillet,
+            ),
+            chamferFeatures=_NS(
+                createInput2=lambda: _NS(chamferEdgeSets=_NS(
+                    addEqualDistanceChamferEdgeSet=lambda c, d, t: None,
+                    addTwoDistancesChamferEdgeSet=lambda c, d1, d2, f, t: None,
+                    addDistanceAndAngleChamferEdgeSet=lambda c, d, a, f, t: None,
+                )),
+                add=self._add_chamfer,
+            ),
+        )
+
+    def _refresh_counts(self):
+        self.bRepBodies.count = len(self._bodies)
+        self.sketches.count = len(self._sks)
+        self.occurrences.count = len(self._occs)
+        self.asBuiltJoints.count = len(self._abjs)
+        self.rigidGroups.count = len(self._rgs)
+
+    def _add_sketch(self, plane):
+        sk = _D35Ent(
+            'Sketch', self.name,
+            sketchPoints=_FakeSkPts33(),
+            originPoint=_NS(geometry=_P(0, 0, 0)),
+            isLightBulbOn=True, isVisible=True,
+            modelToSketchSpace=lambda p: p,
+            sketchCurves=_NS(
+                sketchLines=_NS(
+                    addCenterPointRectangle=lambda c, p: _Coll([
+                        _NS(isConstruction=False, startSketchPoint=_NS(geometry=_P(0, 0, 0)), endSketchPoint=_NS(geometry=_P(1, 0, 0))),
+                        _NS(isConstruction=False, startSketchPoint=_NS(geometry=_P(1, 0, 0)), endSketchPoint=_NS(geometry=_P(1, 1, 0))),
+                    ]),
+                    addByTwoPoints=lambda a, b: _NS(isConstruction=False),
+                ),
+            ),
+            sketchDimensions=_NS(addDistanceDimension=lambda *a: _NS(parameter=_NS(expression=''))),
+            geometricConstraints=_NS(
+                addHorizontal=lambda *a: None, addVertical=lambda *a: None,
+                addMidPoint=lambda *a: None, addCoincident=lambda *a: None,
+                addVerticalPoints=lambda *a: None, addHorizontalPoints=lambda *a: None,
+            ),
+            profiles=_NS(count=1, item=lambda i: _NS()),
+        )
+        self._sks.append(sk)
+        self._tl.append(sk)
+        self._refresh_counts()
+        return sk
+
+    def _make_body(self):
+        sp = _NS(x=0, y=0, z=0, vectorTo=lambda ep: _NS(x=ep.x, y=ep.y, z=ep.z, normalize=lambda: None))
+        e1 = _NS(geometry=_NS(curveType=1, startPoint=sp, endPoint=_P(0, 0, 1)), body=None)
+        b = _NS(edges=_Coll([e1]), faces=_Coll([]), boundingBox=_NS(minPoint=_P(0, 0, 0), maxPoint=_P(2, 2, 1)))
+        e1.body = b
+        return b
+
+    def _add_extrude(self, inp):
+        b = self._make_body()
+        if not self._bodies:
+            self._bodies.append(b)
+        feat = _D35Ent(
+            'Extrude', self.name,
+            extentOne=_NS(distance=_D35Param(f'{self.name}.ext_d', '10 mm')),
+            faces=_Coll([]), bodies=_Coll(self._bodies),
+        )
+        self._tl.append(feat)
+        self._refresh_counts()
+        return feat
+
+    def _add_fillet(self, inp):
+        es = _NS(radius=_D35Param(f'{self.name}.fil_r', '2 mm'))
+        feat = _D35Ent('Fillet', self.name, edgeSets=_Coll([es]), faces=_Coll([]), bodies=_Coll(self._bodies))
+        self._tl.append(feat)
+        self._refresh_counts()
+        return feat
+
+    def _add_chamfer(self, inp):
+        es = _NS(distance=_D35Param(f'{self.name}.ch_d', '1 mm'))
+        feat = _D35Ent('Chamfer', self.name, edgeSets=_Coll([es]), faces=_Coll([]), bodies=_Coll(self._bodies))
+        self._tl.append(feat)
+        self._refresh_counts()
+        return feat
+
+    def _add_new_occ(self, mat):
+        c = _D35Comp(f'comp_{len(self._occs)}', self._tl)
+        o = _D35Occ(self.name, c, mat)
+        self._occs.append(o)
+        self._tl.append(o)
+        self._refresh_counts()
+        return o
+
+    def _add_existing_occ(self, comp, mat):
+        o = _D35Occ(self.name, comp, mat)
+        self._occs.append(o)
+        self._tl.append(o)
+        self._refresh_counts()
+        return o
+
+    def _add_abj(self, inp):
+        j = _D35Ent('AsBuiltJoint', self.name, occurrenceOne=inp.occ1, occurrenceTwo=inp.occ2,
+                    geometry=inp.geom, jointMotion=inp.motion)
+        self._abjs.append(j)
+        self._tl.append(j)
+        self._refresh_counts()
+        return j
+
+    def _add_rg(self, occ_coll, include_children):
+        rg = _D35Ent('RigidGroup', self.name, occurrences=_Coll(list(occ_coll._l)), include_children=include_children)
+        self._rgs.append(rg)
+        self._tl.append(rg)
+        self._refresh_counts()
+        return rg
+
+
+def _make_d35_design(params_ref):
+    _d35_ent_reg.clear()
+    tl = _D35Timeline()
+    root = _D35Comp('root', tl)
+    up = {}
+
+    class _UPColl:
+        @property
+        def count(self):
+            return len(up)
+
+        def item(self, i):
+            return list(up.values())[i]
+
+        def itemByName(self, n):
+            p = up.get(n)
+            return None if (p is None or p.deleted) else p
+
+        def add(self, n, val, u, cmt):
+            p = _D35Param(n, val, u)
+            up[n] = p
+            return p
+
+    return _NS(
+        designType=0,
+        rootComponent=root,
+        timeline=tl,
+        unitsManager=_FakeUM33(params_ref),
+        userParameters=_UPColl(),
+        allParameters=_Coll([]),
+        findEntityByToken=lambda tok: ([_d35_ent_reg[tok]] if tok in _d35_ent_reg and _d35_ent_reg[tok].isValid else []),
+    ), up
+
+
+_saved_adsk35 = {k: sys.modules.get(k) for k in ('adsk', 'adsk.core', 'adsk.fusion')}
+_saved_mat35 = dsl_mod.materials.apply_finish
+try:
+    _m_core35 = types.ModuleType('adsk.core')
+    _m_core35.Point3D = _NS(create=lambda x, y, z: _P(x, y, z))
+    _m_core35.Vector3D = _NS(create=lambda x, y, z: _P(x, y, z))
+    _m_core35.Matrix3D = _FakeMat33
+    _m_core35.ValueInput = _NS(createByString=lambda s: s)
+    _m_core35.Curve3DTypes = _NS(Line3DCurveType=1, Circle3DCurveType=2)
+
+    def _oc35():
+        c = _NS(_l=[])
+        c.add = lambda x: c._l.append(x)
+        return c
+
+    _m_core35.ObjectCollection = _NS(create=_oc35)
+
+    _m_fusion35 = types.ModuleType('adsk.fusion')
+    _m_fusion35.DesignTypes = _NS(ParametricDesignType=0)
+    _m_fusion35.FeatureOperations = _NS(
+        NewBodyFeatureOperation=0, JoinFeatureOperation=1, CutFeatureOperation=2, IntersectFeatureOperation=3,
+    )
+    _m_fusion35.JointDirections = _NS(
+        XAxisJointDirection=0, YAxisJointDirection=1, ZAxisJointDirection=2, CustomJointDirection=3,
+    )
+    _m_fusion35.DimensionOrientations = _NS(
+        AlignedDimensionOrientation=0, HorizontalDimensionOrientation=1, VerticalDimensionOrientation=2,
+    )
+    _m_fusion35.JointGeometry = _NS(createByPoint=lambda sk_pt: _NS(origin=sk_pt.geometry, point=sk_pt))
+
+    _m_adsk35 = types.ModuleType('adsk')
+    _m_adsk35.core = _m_core35
+    _m_adsk35.fusion = _m_fusion35
+    sys.modules['adsk'] = _m_adsk35
+    sys.modules['adsk.core'] = _m_core35
+    sys.modules['adsk.fusion'] = _m_fusion35
+    dsl_mod.materials.apply_finish = lambda *a, **k: _d35_log['finishes'].append((k.get('material'), k.get('color')))
+
+    # --- 35a/b/c: Single-part Tier 1 (param/finish), Tier 3 (in-place scalar), Tier 3 (suffix rebuild) ---
+    _p35_live = {'w': '40 mm', 'h': '10 mm', 'r': '2 mm'}
+    _des35, _up35 = _make_d35_design(_p35_live)
+    _part35_v1 = {
+        'name': 'block',
+        'parameters': dict(_p35_live),
+        'color': 'blue',
+        'timeline': [
+            {'op': 'sketch', 'id': 's1', 'plane': 'xy', 'entities': [
+                {'type': 'center_rectangle', 'center': [0, 0], 'width': 'w', 'height': 'w'}]},
+            {'op': 'extrude', 'id': 'e1', 'sketch': 's1', 'distance': 'h', 'mode': 'new_body'},
+            {'op': 'fillet', 'id': 'f1', 'edges': 'vertical', 'radius': 'r'},
+        ],
+    }
+    _res35_v1 = dsl_mod.execute(_des35, _part35_v1, group_name='VS v1')
+    assert len(_res35_v1['manifest']['root_steps']) == 3
+    _ver35 = {'n': 1, 'dsl': _part35_v1, **_res35_v1}
+
+    # 35a. Tier 1: Parameter-only + color change -> 0 creates, 0 deletes!
+    for _k in _d35_log:
+        _d35_log[_k].clear()
+    _part35_v2 = copy.deepcopy(_part35_v1)
+    _part35_v2['parameters']['w'] = '55 mm'
+    _part35_v2['color'] = 'red'
+    _p35_live['w'] = '55 mm'
+    _res35_v2 = dsl_mod.apply_delta(_des35, _ver35, _part35_v2, group_name='VS v2')
+    assert _res35_v2['delta']['tier'] == 1
+    assert _d35_log['creates'] == [] and _d35_log['deletes'] == []
+    assert _up35['w'].expression == '55 mm' and len(_d35_log['finishes']) == 1
+    assert _des35.timeline._groups[0].name == 'VS v2'
+    _ver35 = {'n': 2, 'dsl': _part35_v2, **_res35_v2}
+
+    # 35b. Tier 3: Mid-timeline scalar edit (extrude.distance & fillet.radius) -> in-place, 0 creates, 0 deletes!
+    for _k in _d35_log:
+        _d35_log[_k].clear()
+    _part35_v3 = copy.deepcopy(_part35_v2)
+    _part35_v3['timeline'][1]['distance'] = 'h + 5 mm'
+    _part35_v3['timeline'][2]['radius'] = '3 mm'
+    _res35_v3 = dsl_mod.apply_delta(_des35, _ver35, _part35_v3, group_name='VS v3')
+    assert _res35_v3['delta']['tier'] == 3 and _res35_v3['delta']['in_place_steps'] == 2
+    assert _res35_v3['delta']['deleted_steps'] == 0 and _res35_v3['delta']['built_steps'] == 0
+    assert _d35_log['creates'] == [] and _d35_log['deletes'] == []
+    assert ('root.ext_d', 'h + 5 mm') in _d35_log['param_edits']
+    assert ('root.fil_r', '3 mm') in _d35_log['param_edits']
+    _ver35 = {'n': 3, 'dsl': _part35_v3, **_res35_v3}
+
+    # 35c. Tier 3: Suffix rebuild (replace fillet with chamfer + add second chamfer) -> prefix s1, e1 untouched!
+    for _k in _d35_log:
+        _d35_log[_k].clear()
+    _part35_v4 = copy.deepcopy(_part35_v3)
+    _part35_v4['timeline'][2] = {'op': 'chamfer', 'id': 'c1', 'edges': 'vertical', 'distance': '1.5 mm'}
+    _part35_v4['timeline'].append({'op': 'chamfer', 'id': 'c2', 'edges': 'all', 'distance': '0.5 mm'})
+    _res35_v4 = dsl_mod.apply_delta(_des35, _ver35, _part35_v4, group_name='VS v4')
+    assert _res35_v4['delta']['deleted_steps'] == 1 and _res35_v4['delta']['built_steps'] == 2
+    assert [x[1] for x in _d35_log['deletes']] == ['Fillet']          # ONLY old fillet deleted!
+    assert [x[1] for x in _d35_log['creates']] == ['Chamfer', 'Chamfer']  # ONLY 2 new chamfers built!
+    assert len(_res35_v4['manifest']['root_steps']) == 4
+    _ver35 = {'n': 4, 'dsl': _part35_v4, **_res35_v4}
+
+    # 35e. Tier 4 fallback: manually deleted tracked entity raises DeltaFallback before mutating
+    _missing_tok = _ver35['manifest']['root_steps'][0]['primary_token']
+    _d35_ent_reg[_missing_tok].isValid = False
+    try:
+        dsl_mod.apply_delta(_des35, _ver35, _part35_v4, group_name='VS v5')
+    except dsl_mod.DeltaFallback:
+        pass
+    else:
+        raise AssertionError('expected DeltaFallback when tracked entity is deleted')
+
+    # Real DSL validation error raises ValueError (NOT DeltaFallback)
+    _d35_ent_reg[_missing_tok].isValid = True
+    try:
+        dsl_mod.apply_delta(_des35, _ver35, {'parameters': {}, 'timeline': []}, group_name='VS v5')
+    except ValueError as _ve:
+        assert not isinstance(_ve, dsl_mod.DeltaFallback)
+    else:
+        raise AssertionError('expected ValueError on invalid DSL')
+
+    # --- 35d. Tier 2: Per-component assembly delta (untouched components, placement-only, joints-only) ---
+    _ap35 = {'w': '20 mm', 'h': '10 mm', 'dx': '30 mm'}
+    _ades35, _aup35 = _make_d35_design(_ap35)
+    _asm35_v1 = {
+        'name': 'rig',
+        'parameters': dict(_ap35),
+        'timeline': [],
+        'components': [
+            {'id': 'a', 'name': 'Part A', 'timeline': list(_box_tl33)},
+            {'id': 'b', 'name': 'Part B', 'material': 'PETG', 'color': '#2E8B57', 'timeline': list(_box_tl33)},
+            {'id': 'c', 'name': 'Part C', 'timeline': list(_box_tl33)},
+        ],
+        'instances': [
+            {'id': 'a1', 'component': 'a', 'grounded': True},
+            {'id': 'b1', 'component': 'b', 'position': ['dx', 0, 0]},
+            {'id': 'c1', 'component': 'c', 'position': [0, 'dx', 0]},
+        ],
+        'joints': [
+            {'id': 'j_ab', 'type': 'rigid', 'part1': 'b1', 'part2': 'a1'},
+        ],
+    }
+    _finish_calls35 = []
+    dsl_mod.materials.apply_finish = lambda *a, **kw: (_finish_calls35.append(kw) or {'material': kw.get('material'), 'appearance': kw.get('color')})
+    _ares_v1 = dsl_mod.execute(_ades35, _asm35_v1, group_name='ASM v1')
+    _aver = {'n': 1, 'dsl': _asm35_v1, **_ares_v1}
+
+    # Edit ONLY Part B (append a chamfer) -> Part A, Part C, and Joints untouched, Part B stays grouped BEFORE Part C & Joints, AND color re-applied after material!
+    for _k in _d35_log:
+        _d35_log[_k].clear()
+    _finish_calls35.clear()
+    _asm35_v2 = copy.deepcopy(_asm35_v1)
+    _asm35_v2['components'][1]['timeline'].append({'op': 'chamfer', 'edges': 'all', 'distance': '1 mm'})
+    _ares_v2 = dsl_mod.apply_delta(_ades35, _aver, _asm35_v2, group_name='ASM v2')
+    assert _ares_v2['delta']['untouched_components'] == 2
+    assert _ares_v2['delta']['rebuilt_components'] == 1
+    assert _ares_v2['delta']['rebuilt_joints'] is False
+    assert _d35_log['deletes'] == [] and [x[1] for x in _d35_log['creates']] == ['Chamfer']
+    _grp_b2 = next((g for g in _ades35.timeline._groups if g.name == 'ASM v2 / Part B'), None)
+    assert _grp_b2 is not None and _grp_b2.count == 4, f'expected Part B re-grouped with 4 items, got {_grp_b2}'
+    assert [it.entity.kind for it in _grp_b2._items] == ['Occurrence', 'Sketch', 'Extrude', 'Chamfer']
+    assert any(fc.get('color') == '#2E8B57' and fc.get('occurrence') is not None for fc in _finish_calls35), 'component color must be re-applied after material finish'
+    _aver = {'n': 2, 'dsl': _asm35_v2, **_ares_v2}
+
+    # Edit ONLY joints (add rigid_group) -> all 3 components untouched, ONLY Joints rebuilt!
+    for _k in _d35_log:
+        _d35_log[_k].clear()
+    _asm35_v3 = copy.deepcopy(_asm35_v2)
+    _asm35_v3['joints'].append({'id': 'rg_all', 'type': 'rigid_group', 'parts': ['a1', 'b1', 'c1']})
+    _ares_v3 = dsl_mod.apply_delta(_ades35, _aver, _asm35_v3, group_name='ASM v3')
+    assert _ares_v3['delta']['untouched_components'] == 3 and _ares_v3['delta']['rebuilt_joints'] is True
+    assert [x[1] for x in _d35_log['deletes']] == ['AsBuiltJoint']
+    assert [x[1] for x in _d35_log['creates']] == ['AsBuiltJoint', 'RigidGroup']
+    _aver = {'n': 3, 'dsl': _asm35_v3, **_ares_v3}
+
+    # Edit ONLY instance placement & grounded -> 0 part geometry deletes/creates, occurrences updated in-place!
+    for _k in _d35_log:
+        _d35_log[_k].clear()
+    _asm35_v4 = copy.deepcopy(_asm35_v3)
+    _asm35_v4['instances'][1]['position'] = ['50 mm', 0, 0]
+    _asm35_v4['instances'][2]['grounded'] = True
+    _ares_v4 = dsl_mod.apply_delta(_ades35, _aver, _asm35_v4, group_name='ASM v4')
+    assert _ares_v4['delta']['untouched_components'] == 3
+    assert all(x[1] in ('AsBuiltJoint', 'RigidGroup') for x in _d35_log['creates'])
+    _occ_b1 = _d35_ent_reg[_ares_v4['manifest']['components']['b']['occ_tokens'][0]]
+    _occ_c1 = _d35_ent_reg[_ares_v4['manifest']['components']['c']['occ_tokens'][0]]
+    assert abs(_occ_b1.transform2.translation.x - 5.0) < 1e-6 and _occ_c1.isGrounded is True
+finally:
+    dsl_mod.materials.apply_finish = _saved_mat35
+    for _k, _v in _saved_adsk35.items():
+        if _v is None:
+            sys.modules.pop(_k, None)
+        else:
+            sys.modules[_k] = _v
 
 print('ok')

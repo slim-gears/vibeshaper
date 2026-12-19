@@ -7,6 +7,7 @@ class FilletFeature(BaseFeature):
     op = 'fillet'
     name = 'Fillet'
     order = 40
+    fusion_kind = 'Fillet'
     schema = {
         'radius': JS_LEN,
         'edges': h.JS_EDGES,
@@ -58,3 +59,45 @@ class FilletFeature(BaseFeature):
         inp.addConstantRadiusEdgeSet(col, adsk.core.ValueInput.createByString(ctx.ex(rad)), True)
         feat = fillets.add(inp)
         ctx.add_feature(step, feat)
+
+    def update_step(self, old_step, new_step, entity, ctx):
+        if ({k: v for k, v in old_step.items() if k not in ('radius', 'distance')}
+                != {k: v for k, v in new_step.items() if k not in ('radius', 'distance')}):
+            return False
+        rad = new_step.get('radius') if 'radius' in new_step else new_step.get('distance')
+        if rad is None:
+            return False
+        edge_sets = ctx.items(ctx.get(entity, 'edgeSets'))
+        if edge_sets and ctx.set_param(edge_sets[0], (('radius',),), ctx.ex(rad)):
+            return True
+        return ctx.set_param(entity, (('radius',),), ctx.ex(rad), unit='mm')
+
+    def sync_step(self, step, entity, ctx):
+        edge_sets = ctx.items(ctx.get(entity, 'edgeSets'))
+        es0 = edge_sets[0] if edge_sets else None
+        expr = (ctx.get(ctx.get(es0, 'radius'), 'expression') if es0 is not None else None) or ctx.first_param_expr(
+            entity, (('radius',),), unit='mm',
+        ) or ctx.first_param_expr(entity, ())
+        if expr:
+            u_expr = ctx.unmap(expr)
+            key = 'radius' if 'radius' in step or 'distance' not in step else 'distance'
+            if not ctx.same_expr(step.get(key), u_expr, 'mm'):
+                step[key] = ctx.clean_expr(u_expr, 'mm')
+                return True
+        return False
+
+    def extract_step(self, entity, ctx):
+        edge_sets = ctx.items(ctx.get(entity, 'edgeSets'))
+        es0 = edge_sets[0] if edge_sets else None
+        expr = (ctx.get(ctx.get(es0, 'radius'), 'expression') if es0 is not None else None) or ctx.first_param_expr(
+            entity, (('radius',),), unit='mm',
+        ) or ctx.first_param_expr(entity, ())
+        if not expr:
+            return []
+        fid = ctx.slug_id(ctx.get(entity, 'name') or 'fillet', 'fillet', False)
+        ctx.register_id(entity, fid, False)
+        return [{
+            'op': self.op,
+            'radius': ctx.clean_expr(ctx.unmap(expr), 'mm'),
+            'edges': ctx.infer_edge_selector(entity),
+        }]

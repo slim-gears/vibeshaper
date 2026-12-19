@@ -80,7 +80,7 @@ class Chat:
         return f'VibeShaper · {self.title} · v{n} [{self.id}]'
 
     def add_version(self, d, source, group_name=None, param_map=None, feature_count=0, placement=None,
-                    occurrences=None):
+                    occurrences=None, manifest=None):
         n = (self.versions[-1]['n'] + 1) if self.versions else 1
         v = {
             'n': n,
@@ -93,6 +93,8 @@ class Chat:
             'occurrences': list(occurrences or []),  # entity tokens of the components it placed
             'created': time.time(),
         }
+        if manifest is not None:
+            v['manifest'] = copy.deepcopy(manifest)
         self.versions.append(v)
         self.current = n
         return v

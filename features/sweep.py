@@ -8,6 +8,7 @@ class SweepFeature(BaseFeature):
     name = 'Sweep'
     order = 120
     target_key = 'sketch'
+    fusion_kind = 'Sweep'
     schema = {
         'sketch': {'type': 'string'},
         'path': {'type': 'string'},
@@ -67,4 +68,28 @@ class SweepFeature(BaseFeature):
         op_mode = ctx.ops.get(mode, adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
         inp = h.own_bodies(sweeps.createInput(prof_arg, path, op_mode), ctx.root, mode)
         feat = sweeps.add(inp)
+        h.try_call(setattr, path_sk, 'isLightBulbOn', False)
+        h.try_call(setattr, path_sk, 'isVisible', False)
         ctx.add_feature(step, feat)
+
+    def sync_step(self, step, entity, ctx):
+        return ctx.sync_mode(step, entity, 'new_body')
+
+    def extract_step(self, entity, ctx):
+        out = []
+        prof_sk = ctx.sketch_from_profiles(entity)
+        prof_sid = ctx.ensure_sketch_id(prof_sk, out)
+        path_sk = None
+        for pe in ctx.items(ctx.get(entity, 'path')):
+            crv = ctx.get(pe, 'curve') or ctx.get(pe, 'entity') or pe
+            path_sk = ctx.get(crv, 'parentSketch')
+            if path_sk is not None:
+                break
+        path_sid = ctx.ensure_sketch_id(path_sk, out)
+        if not prof_sid or not path_sid:
+            return []
+        mode = ctx.read_mode(entity, 'new_body')
+        fid = ctx.slug_id(ctx.get(entity, 'name') or 'sweep', 'sweep', False)
+        ctx.register_id(entity, fid, False)
+        out.append({'op': self.op, 'id': fid, 'sketch': prof_sid, 'path': path_sid, 'mode': mode})
+        return out

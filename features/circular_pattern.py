@@ -45,6 +45,7 @@ class CircularPatternFeature(BaseFeature):
     op = 'circular_pattern'
     name = 'Circular pattern'
     order = 70
+    fusion_kind = 'CircularPattern'
     schema = {
         'feature': {'type': 'string'},
         'axis': JS_AXIS,
@@ -112,3 +113,52 @@ class CircularPatternFeature(BaseFeature):
         if step.get('feature') != fid:
             return 1
         return max(round(ev(step.get('quantity', 1))), 1)
+
+    def update_step(self, old_step, new_step, entity, ctx):
+        if ({k: v for k, v in old_step.items() if k not in ('quantity', 'angle')}
+                != {k: v for k, v in new_step.items() if k not in ('quantity', 'angle')}):
+            return False
+        qty_clean = re.sub(r'\s*(mm|cm|in|deg)\b', '', str(new_step['quantity']).strip()).strip()
+        ok = ctx.set_param(entity, (('quantity',),), qty_clean, role='count', unit='')
+        if 'angle' in new_step or 'angle' in old_step:
+            ok = ok and ctx.set_param(
+                entity, (('totalAngle',),), ctx.angle_ex(str(new_step.get('angle', '360 deg'))),
+                role='angle', unit='deg',
+            )
+        return ok
+
+    def sync_step(self, step, entity, ctx):
+        changed = False
+        q_expr = ctx.first_param_expr(entity, (('quantity',),), role='count', unit='')
+        a_expr = ctx.first_param_expr(entity, (('totalAngle',),), role='angle', unit='deg')
+        if q_expr:
+            u_q = ctx.unmap(q_expr)
+            if not ctx.same_expr(step.get('quantity'), u_q, ''):
+                step['quantity'] = ctx.clean_expr(u_q, '')
+                changed = True
+        if a_expr:
+            u_a = ctx.unmap(a_expr)
+            old_a = step.get('angle', '360 deg')
+            if not ctx.same_expr(old_a, u_a, 'deg'):
+                step['angle'] = ctx.clean_expr(u_a, 'deg')
+                changed = True
+        return changed
+
+    def extract_step(self, entity, ctx):
+        q_expr = ctx.first_param_expr(entity, (('quantity',),), role='count', unit='') or '4'
+        a_expr = ctx.first_param_expr(entity, (('totalAngle',),), role='angle', unit='deg') or '360 deg'
+        axis = ctx.infer_axis(ctx.get(entity, 'axis'), 'z')
+        step_cp = {
+            'op': self.op,
+            'axis': axis,
+            'quantity': ctx.clean_expr(ctx.unmap(q_expr), ''),
+            'angle': ctx.clean_expr(ctx.unmap(a_expr), 'deg'),
+        }
+        in_ents = ctx.items(ctx.get(entity, 'inputEntities'))
+        if in_ents:
+            ref = ctx.lookup_feature_id(in_ents[0])
+            if ref:
+                step_cp['feature'] = ref
+        fid = ctx.slug_id(ctx.get(entity, 'name') or 'circ_pattern', 'circ_pattern', False)
+        ctx.register_id(entity, fid, False)
+        return [step_cp]

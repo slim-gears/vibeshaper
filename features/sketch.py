@@ -15,6 +15,8 @@ class SketchFeature(BaseFeature):
     name = 'Sketch'
     order = 10
     target_key = None
+    fusion_kind = 'Sketch'
+    is_sketch = True
     prompt = (
         'Sketch:\n'
         '   {"op": "sketch", "id": unique_name, "plane": "xy"|"xz"|"yz"|"3d", "offset": length (optional, 2D planes only), '
@@ -166,3 +168,10 @@ class SketchFeature(BaseFeature):
 
     def rebuild_refs(self, step):
         return step.get('entities') if step.get('plane') == '3d' else None
+
+    def sync_step(self, step, entity, ctx):
+        return ctx.sync_sketch(step, entity)
+
+    def extract_step(self, entity, ctx):
+        sk_step = ctx.extract_sketch(entity)
+        return [sk_step] if sk_step is not None else []

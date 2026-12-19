@@ -8,6 +8,7 @@ class OffsetFaceFeature(BaseFeature):
     name = 'Offset face'
     order = 65
     target_key = None
+    fusion_kind = 'OffsetFaces'
     schema = {
         'faces': h.JS_FACES,
         'distance': JS_LEN,
@@ -53,3 +54,35 @@ class OffsetFaceFeature(BaseFeature):
         inp = offset_feats.createInput(list(faces), adsk.core.ValueInput.createByString(ctx.ex(dist)))
         feat = offset_feats.add(inp)
         ctx.add_feature(step, feat)
+
+    def update_step(self, old_step, new_step, entity, ctx):
+        if ({k: v for k, v in old_step.items() if k not in ('distance', 'offset')}
+                != {k: v for k, v in new_step.items() if k not in ('distance', 'offset')}):
+            return False
+        dist = new_step.get('distance') if 'distance' in new_step else new_step.get('offset')
+        if dist is None:
+            return False
+        return ctx.set_param(entity, (('distance',),), ctx.ex(dist), unit='mm')
+
+    def sync_step(self, step, entity, ctx):
+        expr = ctx.first_param_expr(entity, (('distance',),), unit='mm') or ctx.first_param_expr(entity, ())
+        if expr:
+            u_expr = ctx.unmap(expr)
+            key = 'distance' if 'distance' in step or 'offset' not in step else 'offset'
+            if not ctx.same_expr(step.get(key), u_expr, 'mm'):
+                step[key] = ctx.clean_expr(u_expr, 'mm')
+                return True
+        return False
+
+    def extract_step(self, entity, ctx):
+        expr = ctx.first_param_expr(entity, (('distance',),), unit='mm') or ctx.first_param_expr(entity, ())
+        if not expr:
+            return []
+        fid = ctx.slug_id(ctx.get(entity, 'name') or 'offset_face', 'offset_face', False)
+        ctx.register_id(entity, fid, False)
+        faces_sel = ctx.infer_face_normal_selector(ctx.items(ctx.get(entity, 'faces')), 'all')
+        return [{
+            'op': self.op,
+            'faces': faces_sel,
+            'distance': ctx.clean_expr(ctx.unmap(expr), 'mm'),
+        }]

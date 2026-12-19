@@ -6,7 +6,7 @@ import pathlib
 import pkgutil
 from typing import Callable, Dict, List, Optional
 
-from .base import AXES, MODES, PLANES, BaseFeature, BuildContext, ValidationContext
+from .base import AXES, MODES, PLANES, BaseFeature, BuildContext, SyncContext, UpdateContext, ValidationContext
 
 _REGISTRY: Dict[str, BaseFeature] = {}
 _discovered = False
@@ -38,6 +38,16 @@ def unregister_feature(op: str) -> None:
 def get_feature(op: str) -> Optional[BaseFeature]:
     _auto_discover()
     return _REGISTRY.get(op)
+
+
+def get_feature_by_fusion_kind(kind: str) -> Optional[BaseFeature]:
+    _auto_discover()
+    if not kind:
+        return None
+    for feat in get_all_features():
+        if feat.fusion_kind == kind:
+            return feat
+    return None
 
 
 def get_all_features() -> List[BaseFeature]:

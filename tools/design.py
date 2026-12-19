@@ -326,7 +326,43 @@ def _feature_component(e):
     return _get(comp, 'name') if comp else None
 
 
-def _timeline_info(ctx, item):
+def _timeline_items(design):
+    """Flatten `design.timeline`, expanding any collapsed or nested `TimelineGroup`s without duplicates.
+
+    Returns `[(timeline_object, group_name_or_None), ...]` in timeline order.
+    """
+    out = []
+    seen = set()
+
+    def walk(items, group_name=None):
+        for it in items:
+            if _get(it, 'isGroup'):
+                gname = _get(it, 'name') or group_name
+                children = _items(it)
+                if children:
+                    walk(children, gname)
+                continue
+            ent = _get(it, 'entity')
+            tok = _token(ent) if ent is not None else None
+            idx = _get(it, 'index')
+            if tok:
+                key = ('tok', tok)
+            elif idx is not None:
+                key = ('idx', idx)
+            else:
+                key = ('id', id(it))
+            if key in seen:
+                continue
+            seen.add(key)
+            pg = _get(it, 'parentGroup')
+            eff_group = _get(pg, 'name') if pg is not None else group_name
+            out.append((it, eff_group))
+
+    walk(_items(_get(design, 'timeline')))
+    return out
+
+
+def _timeline_info(ctx, item, group_name=None):
     e = _get(item, 'entity')
     info = {'index': _get(item, 'index'), 'name': _get(item, 'name') or _get(e, 'name'),
             'type': 'Group' if _get(item, 'isGroup') else _kind_name(e)}
@@ -345,8 +381,9 @@ def _timeline_info(ctx, item):
     if _get(item, 'isRolledBack'):
         info['rolled_back'] = True
     grp = _get(item, 'parentGroup')
-    if grp is not None:
-        info['group'] = _get(grp, 'name')
+    gname = _get(grp, 'name') if grp is not None else group_name
+    if gname:
+        info['group'] = gname
     return info
 
 
@@ -400,25 +437,44 @@ def _face_info(face):
 
 # ---------------------------------------------------------------- tools
 
+def _document_id(doc):
+    if doc is None:
+        return None
+    df = _get(doc, 'dataFile')
+    df_id = _get(df, 'id') if df is not None else None
+    if df_id:
+        return str(df_id)
+    cid = _get(doc, 'creationId')
+    if cid:
+        return str(cid)
+    name = _get(doc, 'name')
+    return f'doc:{name}' if name else None
+
+
 def get_overview(ctx, args):
     d = ctx.design
     root = _root(ctx)
     intent = _get(d, 'designIntent')
-    doc = _get(_get(d, 'parentDocument'), 'name')
+    pdoc = _get(d, 'parentDocument')
+    doc = _get(pdoc, 'name')
+    doc_id = _document_id(pdoc)
     occs = _items(_get(root, 'allOccurrences'))
     bodies = len(_items(root.bRepBodies)) + sum(len(_items(o.component.bRepBodies)) for o in occs)
     sketches = len(_items(root.sketches)) + sum(len(_items(o.component.sketches)) for o in occs)
     um = _get(d, 'unitsManager')
-    return {
+    out = {
         'document': doc,
         'type': {0: 'Part', 1: 'Assembly', 2: 'Hybrid'}.get(intent, 'Design'),
         'units': _get(um, 'defaultLengthUnits'),
         'note': 'Tool results use mm and world coordinates; ids work with every tool.',
         'root': {'id': 'root', 'name': root.name},
         'counts': {'occurrences': len(occs), 'bodies': bodies, 'sketches': sketches,
-                   'timeline': len(_items(_get(d, 'timeline'))), 'user_parameters': len(_items(d.userParameters))},
+                   'timeline': len(_timeline_items(d)), 'user_parameters': len(_items(d.userParameters))},
         'selection': [_describe(ctx, e) for e in ctx.selection][:20],
     }
+    if doc_id:
+        out['document_id'] = doc_id
+    return out
 
 
 def list_components(ctx, args):
@@ -446,7 +502,7 @@ def get_component(ctx, args):
     comp, occ = _component_of(ctx, args.get('id'))
     token = _token(comp)
     features = 0
-    for item in _items(_get(ctx.design, 'timeline')):
+    for item, _ in _timeline_items(ctx.design):
         pc = _get(_get(item, 'entity'), 'parentComponent')
         if pc is not None and _token(pc) == token:
             features += 1
@@ -543,12 +599,12 @@ def get_sketch(ctx, args):
 
 
 def get_timeline(ctx, args):
-    items = _items(_get(ctx.design, 'timeline'))
+    items = _timeline_items(ctx.design)
     if args.get('component'):
         comp, _occ = _component_of(ctx, args['component'])
         token = _token(comp)
-        items = [i for i in items if _token(_get(_get(i, 'entity'), 'parentComponent')) == token]
-    return _page([_timeline_info(ctx, i) for i in items], args)
+        items = [(i, g) for i, g in items if _token(_get(_get(i, 'entity'), 'parentComponent')) == token]
+    return _page([_timeline_info(ctx, i, g) for i, g in items], args)
 
 
 def get_feature(ctx, args):
@@ -618,8 +674,8 @@ def find(ctx, args):
             hits += [{'kind': 'sketch', **_sketch_info(ctx, _in_context(s, occ))} for s in _items(comp.sketches)
                      if text in s.name.lower()]
     if want('feature'):
-        hits += [{'kind': 'feature', **_timeline_info(ctx, i)} for i in _items(_get(ctx.design, 'timeline'))
-                 if text in str(_get(i, 'name') or '').lower()]
+        hits += [{'kind': 'feature', **_timeline_info(ctx, i, g)} for i, g in _timeline_items(ctx.design)
+                 if text in str(_get(i, 'name') or _get(_get(i, 'entity'), 'name') or '').lower()]
     if want('parameter'):
         hits += [{'kind': 'parameter', **_param_info(p)} for p in _items(ctx.design.userParameters)
                  if text in p.name.lower()]

@@ -20,11 +20,11 @@ _SYSTEM_HEAD = """You are a CAD engineer. Convert the user's request into a para
 Output ONLY the JSON object.
 
 FORMAT
-{"parameters": {name: expression, ...}, "timeline": [step, ...]}
+{"name": optional_name, "material": optional_material, "color": optional_color, "parameters": {name: expression, ...}, "timeline": [step, ...]}
 (a design of several parts adds "components" and "instances"; see ASSEMBLIES)
 
 PARAMETERS
-- snake_case names; values like "60 mm" or expressions over earlier parameters ("width - 2 * wall").
+- snake_case names; values like "60 mm" or expressions over other parameters ("width - 2 * wall").
 - Put every meaningful dimension in a parameter and reference it everywhere (sketches, offsets, distances),
   so the user can edit the design later. Lengths are mm. Expressions may use + - * / and parentheses.
 - Prefix parameter names with the part or component name where helpful (e.g. "elbow_od", "flange_dia", "boss_len")
@@ -43,20 +43,32 @@ OPERATIONS (Each timeline step must contain ONLY its required keys!):
 """
 
 _SYSTEM_ASSEMBLIES = """
-ASSEMBLIES (a design made of separate parts: a frame of profiles, a box with a lid, a gearbox)
+ASSEMBLIES (separate parts, nested sub-assemblies, and motion joints)
 {"parameters": {...}, "timeline": [],
- "components": [{"id": name, "name": "Readable part name", "timeline": [step, ...]}, ...],
- "instances": [{"component": component_id, "id": name (optional), "position": [x, y, z] (optional, default [0, 0, 0]),
-                "rotate": [{"axis": "x"|"y"|"z", "angle": angle}, ...] (optional)}, ...]}
-- Each component is its own part with its own timeline (its own sketch and feature ids). Parameters are shared by all.
+ "components": [{"id": name, "name": "Readable part name", "material": optional_material, "color": optional_color,
+                 "timeline": [step, ...] (optional when nested "components" or "include" is present),
+                 "include": "./path/to/sub.json", "parameters": {child_param: expr} (optional modular file include),
+                 "components": [...], "instances": [...], "joints": [...] (optional nested sub-assembly)}, ...],
+ "instances": [{"component": component_id, "id": name (optional), "color": optional_color, "grounded": true|false (optional),
+                "position": [x, y, z] (optional, default [0, 0, 0]),
+                "rotate": [{"axis": "x"|"y"|"z", "angle": angle}, ...] (optional)}, ...],
+ "joints": [{"id": name (optional), "name": text (optional), "type": joint_type, ...}, ...]}
+- Each component is its own part with its own timeline (its own sketch and feature ids). Parameters are shared across all levels.
+- Nested sub-assemblies: any component may contain its own "components", "instances", and "joints" (up to 8 levels deep);
+  placing a sub-assembly multiple times shares its geometry and internal joints and multiplies BOM quantities automatically.
 - Identical parts are ONE component placed by several instances (four equal legs: one component, four instances).
-  Model it once around its own origin (a leg standing up from [0, 0, 0]); each instance turns it about the world axes
-  through that origin, in the order given, then moves it to "position".
+  Model it once around its own origin; each instance turns it about world axes in order, then moves it to "position".
 - A component without instances is placed once, exactly where its timeline modeled it.
+- Set "grounded": true on the fixed base instance. Joint occurrence refs ("part1"/"part2"/"parts") accept an instance id,
+  a single-instance component id, or a nested path like "sub_inst/child_inst".
 - Parts that differ in any size are separate components. An instance can't be a mirror image: turn the part instead,
   or make a separate component.
 - The top-level "timeline" may stay empty when everything is in components.
 
+JOINT TYPES (for "joints" at root or inside any sub-assembly)
+"""
+
+_SYSTEM_BOM = """
 BILL OF MATERIALS (optional: for designs meant to be built, ordered and assembled)
 - Bought parts made by ready-made steps (motors, rails, extrusions...) and screws given on bolt holes are counted
   automatically, once per instance of their component and per pattern copy.
@@ -64,7 +76,7 @@ BILL OF MATERIALS (optional: for designs meant to be built, ordered and assemble
   [{"category": "Electronics", "item": "24 V 6 A power supply", "qty": 1, "note": text (optional), "link": url (optional)}]
   Cables: "unit": "m" and "qty" a length expression, e.g. {"category": "Wiring", "item": "4-core 22 AWG cable",
   "unit": "m", "qty": "x_travel + 400 mm", "round": 0.5} (rounded up to 0.5 m).
-- A component that isn't a bought part is listed as a part to make; give it "material" (e.g. "PETG").
+- A component (or single-part design) that isn't a bought part is listed as a part to make; give it "material" (e.g. "PETG", "PLA", "Aluminum 6061", "Brass", "Stainless Steel") and optionally "color" (e.g. "#ff6600", "matte black", "orange", "clear", [255, 102, 0]). VibeShaper applies the physical material and color in Fusion 360 as well as recording "material" in the BOM.
 
 RULES & BEST PRACTICES
 - NEVER combine two operations into one step! Each operation MUST be its own separate entry in the `timeline` array."""
@@ -160,7 +172,7 @@ READY-MADE SHAPES (one step each; use them instead of drawing these by hand)
 def _build_system():
     parts = [
         _SYSTEM_HEAD + dsl.features_prompt(),
-        _SYSTEM_ASSEMBLIES,
+        _SYSTEM_ASSEMBLIES + dsl.joints_prompt() + '\n' + _SYSTEM_BOM,
         dsl.feature_rules_prompt(),
         _SYSTEM_RULES_TAIL + _SYSTEM_EXAMPLES,
     ]

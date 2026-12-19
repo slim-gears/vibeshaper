@@ -132,8 +132,9 @@ def _line(it, times, ev, where):
     return key, q * times, it.get('round')
 
 
-def collect(d):
+def collect(d, base_dir=None):
     """The design's bill of materials: a list of rows {Category, Item, Qty, Unit, Note, Link}."""
+    d = dsl.resolve_includes(d, base_dir=base_dir)
     dsl.validate(d)
     ev = Evaluator((dsl.expand_shapes(d).get('parameters') or {}))
     totals, rounding, order = {}, {}, []
@@ -170,16 +171,24 @@ def collect(d):
             times, 'made parts')
 
     if d.get('timeline') and not timeline(d['timeline'], 1, 'timeline'):
-        made(d.get('name') or 'Main part', None, 1)
-    placed = {}
-    for inst in d.get('instances') or []:
-        placed[inst['component']] = placed.get(inst['component'], 0) + 1
-    for k, c in enumerate(d.get('components') or []):
-        times = placed.get(c['id'], 1)
-        whole = timeline(c['timeline'], times, f'components[{k}].timeline')
-        whole = add(c.get('bom', []), times, f'components[{k}].bom') or whole
-        if not whole:
-            made(c.get('name') or c['id'], c.get('material'), times)
+        made(d.get('name') or 'Main part', d.get('material'), 1)
+
+    def walk_components(container, mult, where_prefix='', suppress_made=False):
+        placed = {}
+        for inst in container.get('instances') or []:
+            placed[inst['component']] = placed.get(inst['component'], 0) + 1
+        for k, c in enumerate(container.get('components') or []):
+            w = f'{where_prefix}components[{k}]'
+            times = mult * placed.get(c['id'], 1)
+            c_tl = c.get('timeline') or []
+            whole = timeline(c_tl, times, f'{w}.timeline') if c_tl else False
+            whole = add(c.get('bom', []), times, f'{w}.bom') or whole
+            if c_tl and not whole and not suppress_made:
+                made(c.get('name') or c['id'], c.get('material'), times)
+            if c.get('components'):
+                walk_components(c, times, where_prefix=f'{w}.', suppress_made=suppress_made or whole)
+
+    walk_components(d, 1)
     add(d.get('bom', []), 1, 'bom')
 
     rows = []
@@ -206,8 +215,7 @@ def main(argv):
     if len(argv) not in (2, 3):
         print('usage: python bom.py design.json [out.csv]', file=sys.stderr)
         return 2
-    with open(argv[1], encoding='utf-8') as f:
-        text = to_csv(collect(json.load(f)))
+    text = to_csv(collect(dsl.load(argv[1])))
     if len(argv) == 3:
         with open(argv[2], 'w', encoding='utf-8-sig', newline='') as f:  # Excel reads the BOM mark as UTF-8
             f.write(text)

@@ -9,6 +9,7 @@ class CoilFeature(BaseFeature):
     op = 'coil'
     name = 'Coil'
     order = 130
+    sync_consume_kinds = ('Sketch', 'Sketch', 'Sweep')
     schema = {
         'diameter': JS_LEN,
         'pitch': JS_LEN,

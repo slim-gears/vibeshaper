@@ -7,6 +7,7 @@ class ShellFeature(BaseFeature):
     op = 'shell'
     name = 'Shell'
     order = 60
+    fusion_kind = 'Shell'
     schema = {
         'thickness': JS_LEN,
         'remove_faces': {'enum': ['top', 'bottom', 'none']},
@@ -45,3 +46,39 @@ class ShellFeature(BaseFeature):
         inp.insideThickness = adsk.core.ValueInput.createByString(ctx.ex(step['thickness']))
         feat = shells.add(inp)
         ctx.add_feature(step, feat)
+
+    def update_step(self, old_step, new_step, entity, ctx):
+        if ({k: v for k, v in old_step.items() if k != 'thickness'}
+                != {k: v for k, v in new_step.items() if k != 'thickness'}):
+            return False
+        return ctx.set_param(entity, (('insideThickness',), ('thickness',)), ctx.ex(new_step['thickness']), unit='mm')
+
+    def sync_step(self, step, entity, ctx):
+        expr = ctx.first_param_expr(
+            entity, (('insideThickness',), ('thickness',)), unit='mm',
+        ) or ctx.first_param_expr(entity, ())
+        if expr:
+            u_expr = ctx.unmap(expr)
+            if not ctx.same_expr(step.get('thickness'), u_expr, 'mm'):
+                step['thickness'] = ctx.clean_expr(u_expr, 'mm')
+                return True
+        return False
+
+    def extract_step(self, entity, ctx):
+        expr = ctx.first_param_expr(
+            entity, (('insideThickness',), ('thickness',)), unit='mm',
+        ) or ctx.first_param_expr(entity, ())
+        if not expr:
+            return []
+        fid = ctx.slug_id(ctx.get(entity, 'name') or 'shell', 'shell', False)
+        ctx.register_id(entity, fid, False)
+        ents = ctx.items(ctx.get(entity, 'inputEntities'))
+        if any(ctx.kind_name(e) == 'BRepBody' for e in ents):
+            rem = 'none'
+        else:
+            rem = ctx.infer_face_normal_selector(ents, 'top')
+        return [{
+            'op': self.op,
+            'thickness': ctx.clean_expr(ctx.unmap(expr), 'mm'),
+            'remove_faces': rem,
+        }]

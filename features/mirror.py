@@ -7,6 +7,7 @@ class MirrorFeature(BaseFeature):
     op = 'mirror'
     name = 'Mirror'
     order = 100
+    fusion_kind = 'Mirror'
     schema = {
         'feature': {'type': 'string'},
         'plane': JS_PLANE,
@@ -78,3 +79,29 @@ class MirrorFeature(BaseFeature):
             inp.isCombine = bool(step.get('combine', True))
         feat = mirrors.add(inp)
         ctx.add_feature(step, feat)
+
+    def sync_step(self, step, entity, ctx):
+        comb = ctx.get(entity, 'isCombine')
+        if isinstance(comb, bool) and comb != step.get('combine', True):
+            step['combine'] = comb
+            return True
+        return False
+
+    def extract_step(self, entity, ctx):
+        plane = 'xz'
+        mp = ctx.get(entity, 'mirrorPlane')
+        mp_name = str(ctx.get(mp, 'name') or '').strip().lower()
+        if mp_name in ('xy', 'xz', 'yz'):
+            plane = mp_name
+        step_m = {'op': self.op, 'plane': plane}
+        in_ents = ctx.items(ctx.get(entity, 'inputEntities'))
+        if in_ents:
+            ref = ctx.lookup_feature_id(in_ents[0])
+            if ref:
+                step_m['feature'] = ref
+        comb = ctx.get(entity, 'isCombine')
+        if isinstance(comb, bool):
+            step_m['combine'] = comb
+        fid = ctx.slug_id(ctx.get(entity, 'name') or 'mirror', 'mirror', False)
+        ctx.register_id(entity, fid, False)
+        return [step_m]

@@ -22,6 +22,8 @@ Every model definition is a single JSON object with two required top-level keys 
 ```
 
 * **`name`** *(optional string)*: Base identifier for the part. Used as a prefix if parameter names must be disambiguated when loaded alongside existing designs.
+* **`material`** *(optional string)*: Physical material name (e.g. `"Brass"`, `"Aluminum 6061"`, `"Stainless Steel"`, `"PETG"`, `"PLA"`, `"ABS"`, `"TPU"`). Applied to the part in Fusion 360 and recorded in the Bill of Materials.
+* **`color`** *(optional string or `[r, g, b]` / `[r, g, b, a]`)*: Visual color / appearance override applied in Fusion 360 (hex like `"#ff6600"`, named color with optional finish like `"orange"`, `"matte black"`, `"anodized blue"`, `"clear"`, RGB array `[255, 102, 0]`, or a Fusion Appearance Library name).
 * **`parameters`** *(required object)*: Key-value map of user parameters driving the geometry.
 * **`timeline`** *(required array)*: Ordered list of modeling operations executed sequentially to build the 3D parametric history.
 
@@ -132,7 +134,7 @@ A sketch step contains a non-empty `entities` array. Every entity may include an
 
 ## 5. Timeline Operations
 
-The `timeline` is an ordered array of step objects. Each step specifies `"op"` from the 15 core operations below or the shape plugins in Section 5.16.
+The `timeline` is an ordered array of step objects. Each step specifies `"op"` from the 16 core operations below or the shape plugins in Section 5.17.
 
 ### 5.1. `sketch` (Sketch)
 ```text
@@ -169,12 +171,12 @@ Fillet (ONLY uses radius and edges! NEVER put thickness or remove_faces here!):
 
 ### 5.5. `chamfer` (Chamfer)
 ```text
-Chamfer (ONLY uses distance and edges!):
-   {"op": "chamfer", "distance": length, "edges": "vertical"|"top"|"bottom"|"circular"|"all"|edge_object}
+Chamfer:
+   {"op": "chamfer", "distance": length, "distance2": length (optional, two-distance asymmetric chamfer), "angle": angle (optional, distance-and-angle chamfer; mutually exclusive with distance2), "flip": false (optional, swaps adjacent faces for two-distance or distance-and-angle), "edges": "vertical"|"top"|"bottom"|"circular"|"all"|edge_object}
    edge_object picks edges made by an earlier step: {"feature": step_id, "faces": "all"|"side"|"start"|"end" (optional), "exclude": step_id or [ids] (optional, drops edges touching those steps' faces), "on": sketch_id (optional, only edges in that sketch's plane), "type": "circle"|"line" (optional), "at": "top"|"bottom" (optional, highest/lowest Z), "direction": "x"|"y"|"z" (optional, line edge axis)}.
    Prefer it over the broad words when only some edges should change, e.g. {"feature": "screw_cut", "type": "circle", "exclude": "pocket_cut"}.
 ```
-* **Step keys**: `op`, `id` *(optional unless required above)*, `distance`, `edges`, `target`
+* **Step keys**: `op`, `id` *(optional unless required above)*, `distance`, `distance2`, `angle`, `flip`, `edges`, `target`
 
 ### 5.6. `shell` (Shell)
 ```text
@@ -214,10 +216,10 @@ Linear Pattern:
 ### 5.10. `thread` (Thread)
 ```text
 Thread:
-   {"op": "thread", "feature": feature_id (optional), "target": "internal"|"external"|"all" (optional), "modeled": true|false (optional, default true), "designation": "M6x1" (optional), "clearance": length (optional, e.g. "0.15 mm" for 3D-printed threads; offsets thread faces inward)}
+   {"op": "thread", "feature": feature_id (optional), "target": "internal"|"external"|"all" (optional), "modeled": true|false (optional, default true), "thread_type": "ISO Metric profile"|"BSP Pipe Threads"|"ANSI Unified Screw Threads"|... (optional; auto-detected from designation), "designation": "M6x1"|"G 1/2"|"G 1/2-14"|"1/4-20 UNC"|"TR10x2" (optional), "thread_class": "6g"|"A"|"2A" (optional), "clearance": length (optional, e.g. "0.15 mm" for 3D-printed threads; offsets thread faces inward)}
 ```
-* **Step keys**: `op`, `id` *(optional unless required above)*, `feature`, `target`, `modeled`, `designation`, `thread_class`, `diameter`, `clearance`
-- To thread a hole, bore, or bolt, add a `thread` step specifying the cut feature: `{"op": "thread", "feature": "bore_cut", "target": "internal", "designation": "M20x2.5", "clearance": "0.15 mm"}`. Physical 3D threads are modeled by default (`modeled: true`); set `"clearance"` (e.g. `"0.1 mm"`–`"0.2 mm"`) on 3D-printed threads to offset the thread faces inward automatically.
+* **Step keys**: `op`, `id` *(optional unless required above)*, `feature`, `target`, `modeled`, `thread_type`, `designation`, `thread_class`, `diameter`, `clearance`
+- To thread a hole, bore, pipe, or bolt, add a `thread` step specifying the feature: `{"op": "thread", "feature": "bore_cut", "target": "internal", "designation": "M20x2.5", "clearance": "0.15 mm"}`. Non-metric standards work natively: pass `"designation": "G 1/2"` (or `"G 1/2-14"`) with optional `"thread_type": "BSP Pipe Threads"`, `"1/4-20 UNC"` (`"ANSI Unified Screw Threads"`), or `"TR10x2"` (`"ISO Metric Trapezoidal Threads"`). Physical 3D threads are modeled by default (`modeled: true`); set `"clearance"` (e.g. `"0.1 mm"`–`"0.2 mm"`) on 3D-printed threads to offset the thread faces inward automatically.
 
 ### 5.11. `mirror` (Mirror)
 ```text
@@ -262,7 +264,15 @@ Coil (Spring / Helix):
 * **Step keys**: `op`, `id` *(optional unless required above)*, `diameter`, `pitch`, `revolutions`, `section_size`, `section`, `axis`, `center`, `mode`, `clockwise`
 - For springs, coils, or screw helices, use `coil` with `diameter` (major coil diameter), `section_size` (wire diameter), and `pitch` / `revolutions` (or `height`).
 
-### 5.16. Shapes (plugin steps)
+### 5.16. `appearance` (Appearance / Material)
+```text
+Appearance / Material (set physical material and/or color on a body; prefer top-level or component "material"/"color" when styling a whole part):
+   {"op": "appearance", "target": body_or_feature_id (optional, default last body), "material": "Brass"|"Aluminum 6061"|"Stainless Steel"|"PETG"|"PLA" (optional), "color": "#ff6600"|"orange"|"matte black"|[r,g,b] (optional), "roughness": 0.0..1.0 (optional)}
+```
+* **Step keys**: `op`, `id` *(optional unless required above)*, `target`, `material`, `color`, `roughness`
+- Set `"material"` (e.g. `"Brass"`, `"Aluminum 6061"`, `"Steel"`, `"PETG"`, `"PLA"`) and/or `"color"` (e.g. `"#ff6600"`, `"matte black"`, `"clear"`, `[255, 102, 0]`) directly on the top-level design or on each entry in `"components"` (and `"color"` on `"instances"` for per-copy colors). Use the `appearance` step only when individual bodies inside the same component need different materials or colors.
+
+### 5.17. Shapes (plugin steps)
 Ready-made parametric parts and features in `shapes/`. Each expands into ordinary parameters and timeline steps before validation and build, prefixed by its required `"id"` (`<id>_...`). Every preset dimension can be overridden.
 
 #### `spur_gear` — Spur gear
@@ -404,8 +414,8 @@ Ready-made parametric parts and features in `shapes/`. Each expands into ordinar
 * **Step keys**: `op`, `id` *(required)*, `note`, `collet`, `diameter`, `length`, `nose`, `nose_len`
 <!-- END AUTO-GENERATED PLUGINS -->
 
-### 5.15. Assemblies: `components` and `instances`
-A design made of separate parts lists them under `components`. Each becomes a Fusion component with its own timeline; identical parts are one component placed several times by `instances`, so the parts list counts them and editing the component changes every copy.
+### 5.15. Assemblies: `components`, `instances`, nested sub-assemblies, and `joints`
+A design made of separate parts lists them under `components`. Each becomes a Fusion component with its own timeline; identical parts (or entire repeated sub-assemblies) are one component placed several times by `instances`, so the parts list multiplies them recursively and editing the component changes every copy.
 
 ```json
 {
@@ -420,19 +430,71 @@ A design made of separate parts lists them under `components`. Each becomes a Fu
       {"op": "extrude", "sketch": "top_sk", "distance": "top_t", "mode": "new_body"}]}
   ],
   "instances": [
-    {"component": "leg", "position": ["top_w / 2 - leg_inset", "top_d / 2 - leg_inset", 0]},
-    {"component": "leg", "position": ["leg_inset - top_w / 2", "top_d / 2 - leg_inset", 0]},
-    {"component": "leg", "position": ["leg_inset - top_w / 2", "leg_inset - top_d / 2", 0]},
-    {"component": "leg", "position": ["top_w / 2 - leg_inset", "leg_inset - top_d / 2", 0]}
+    {"id": "top_1", "component": "top", "grounded": true},
+    {"id": "leg_fl", "component": "leg", "position": ["top_w / 2 - leg_inset", "top_d / 2 - leg_inset", 0]},
+    {"id": "leg_fr", "component": "leg", "position": ["leg_inset - top_w / 2", "top_d / 2 - leg_inset", 0]},
+    {"id": "leg_rl", "component": "leg", "position": ["leg_inset - top_w / 2", "leg_inset - top_d / 2", 0]},
+    {"id": "leg_rr", "component": "leg", "position": ["top_w / 2 - leg_inset", "leg_inset - top_d / 2", 0]}
+  ],
+  "joints": [
+    {"id": "table_lock", "type": "rigid_group", "parts": ["top_1", "leg_fl", "leg_fr", "leg_rl", "leg_rr"]}
   ]
 }
 ```
-* **`parameters`** are shared by every component.
-* **`components`**: each has an **`id`** (snake_case), an optional **`name`** shown in Fusion, and a non-empty **`timeline`**. Sketch and feature ids belong to their component, so two components may both have a `base_sk`. The rules of section 6 apply to each timeline.
-* **`instances`** *(optional)*: each names a **`component`**, with an optional **`id`**, a **`position`** `[x, y, z]` (default the origin) and **`rotate`**, a list of `{"axis": "x"|"y"|"z", "angle": angle}`. The component is turned about the world axes through its own origin, in the order given, then moved to `position`. A component with no instances is placed once, where its timeline modeled it.
+* **`parameters`** are shared by every component and sub-assembly at all nesting levels.
+* **`components`**: each has an **`id`** (snake_case), an optional **`name`** shown in Fusion, optional **`material`** and **`color`**, and either a non-empty **`timeline`**, nested **`components`** (a sub-assembly), or both. Sketch and feature ids belong to their component, so two components may both have a `base_sk`. The rules of section 6 apply to each timeline.
+* **Nested sub-assemblies**: any entry in `components` may recursively contain its own `components`, `instances`, and `joints` (up to 8 levels deep), with `timeline` optional when it is a pure container. When a sub-assembly is placed multiple times via `instances`, Fusion creates linked occurrences that automatically share its child components, geometry, and internal joints, and `bom.collect()` multiplies leaf quantities by parent × child instance counts.
+* **Modular file includes (`"include"`)**: any entry in `components` may reference a standalone VibeShaper `.json` file instead of inlining `timeline`/`components`/`instances`/`joints`:
+  ```json
+  {
+    "id": "wheel_assy",
+    "include": "./subassemblies/wheel.json",
+    "parameters": { "bore_dia": "axle_dia", "tire_od": "85 mm" },
+    "color": "matte black"
+  }
+  ```
+  * Relative paths resolve against the including file's directory (nested includes resolve relative to each file's own folder; circular includes are rejected).
+  * The included file's `"parameters"` are automatically namespaced as `<id>_<param>` (e.g. `wheel_assy_bore_dia`), and all expressions inside its timeline, instances, joints, and BOM are rewritten — so two included files can use the same parameter names without colliding, and the same file can be included twice under different `id`s with different sizes.
+  * Optional `"parameters"` on the include node overrides child parameters using literals or **parent parameter expressions** (e.g. `"bore_dia": "axle_dia"`). `name`, `material`, `color` override the included file's metadata, and `"bom"` appends extra BOM entries.
+  * Pass `path` (or `base_dir` alongside inline `dsl`) to `validate_dsl` / `build_dsl` / `dsl.load(path)` / `python bom.py main.json`.
+* **`instances`** *(optional)*: each names a **`component`** in the same assembly level, with an optional **`id`** (required when referencing a multi-instance component from `joints`), optional **`color`** override for that copy, optional **`grounded`**: `true|false` (pins the occurrence in place via Fusion `isGrounded`), a **`position`** `[x, y, z]` (default the origin), and **`rotate`**, a list of `{"axis": "x"|"y"|"z", "angle": angle}`. The component is turned about the world axes through its own origin, in the order given, then moved to `position`. A component with no instances is placed once, where its timeline modeled it.
+* **`joints`** *(optional, allowed at the root assembly and inside any sub-assembly)*: creates Fusion 360 **As-Built Joints** and **Rigid Groups** connecting occurrences in their already-positioned locations. Ground the fixed base part (`"grounded": true` on its instance) so kinematic joints move only the intended parts.
+  * Common keys: **`type`** *(required)*, optional **`id`** (snake_case), optional **`name`**. Pairwise joints take **`part1`** and **`part2`** *(an instance `id`, a single-instance component `id`, or a slash-separated nested path like `"wheel_fl/hub"` targeting a child inside a sub-assembly)*; **`rigid_group`** takes **`parts`** *(a list of 2+ occurrence refs, or 1 sub-assembly with `"include_children": true`)*. Non-rigid motion joints also take **`origin`**: `[x, y, z]` (joint pivot/reference point in the parent assembly's coordinates, default `[0, 0, 0]`).
+  * **All supported types (7 motion joints + rigid group)**:
+    1. **`"rigid"`** — locks `part1` and `part2` together with 0 DOF (`origin` not needed).
+    2. **`"rigid_group"`** — Fusion **Rigid Group** locking all listed **`parts`** together in one feature (cleaner than N−1 pairwise `rigid` joints). Optional **`include_children`**: `true|false` (default `false`; set `true` to also lock child components of listed sub-assemblies).
+    3. **`"revolute"`** — hinge/rotation around **`axis`** (`"x"|"y"|"z"`, default `"z"`). Optional **`limits`** (or `rotation_limits`): `{"min": deg, "max": deg, "rest": deg}` and initial **`value`** (or `rotation`, degrees).
+    4. **`"slider"`** — linear translation along **`axis`** (`"x"|"y"|"z"`, default `"z"`). Optional **`limits`** (or `slide_limits`): `{"min": len, "max": len, "rest": len}` and initial **`value`** (or `slide`, length).
+    5. **`"cylindrical"`** — rotation + linear slide along the same **`axis`** (`"x"|"y"|"z"`, default `"z"`). Optional **`rotation_limits`**, **`slide_limits`**, **`rotation`** (deg), **`slide`** (length).
+    6. **`"pin_slot"`** — rotation around **`axis`** (`"x"|"y"|"z"`, default `"z"`) + linear slide along a perpendicular **`slide_axis`** (default `"x"`, or `"y"` when `axis` is `"x"`). Optional **`rotation_limits`**, **`slide_limits`**, **`rotation`** (deg), **`slide`** (length).
+    7. **`"planar"`** — 2D translation + in-plane rotation perpendicular to normal **`axis`** (`"x"|"y"|"z"`, default `"z"`), with optional perpendicular **`slide_axis`** for primary slide direction. Optional **`rotation_limits`**, **`slide_limits`** (or `primary_slide_limits`), **`slide_limits2`** (or `secondary_slide_limits`), **`rotation`** (deg), **`slide`** (or `primary_slide`), **`slide2`** (or `secondary_slide`).
+    8. **`"ball"`** — 3-axis spherical gimbal around `origin` with optional **`pitch_axis`** (default `"z"`) and **`yaw_axis`** (default `"x"`, must differ from `pitch_axis`). Optional **`pitch_limits`**, **`yaw_limits`**, **`roll_limits`** and initial **`pitch`**, **`yaw`**, **`roll`** (degrees).
+  * Example nested sub-assembly with motion joints:
+    ```json
+    "components": [
+      {"id": "base", "timeline": [...]},
+      {"id": "arm_sub", "components": [
+        {"id": "link", "timeline": [...]},
+        {"id": "roller", "timeline": [...]}
+      ], "instances": [
+        {"id": "link_1", "component": "link"},
+        {"id": "roller_1", "component": "roller", "position": ["arm_len", 0, 0]}
+      ], "joints": [
+        {"id": "roller_spin", "type": "revolute", "part1": "roller_1", "part2": "link_1", "origin": ["arm_len", 0, 0], "axis": "z"}
+      ]}
+    ],
+    "instances": [
+      {"id": "base_1", "component": "base", "grounded": true},
+      {"id": "arm_l", "component": "arm_sub", "position": [0, 0, "pivot_z"]}
+    ],
+    "joints": [
+      {"id": "arm_hinge", "type": "revolute", "part1": "arm_l/link_1", "part2": "base_1",
+       "origin": [0, 0, "pivot_z"], "axis": "y", "limits": {"min": "-45 deg", "max": "45 deg", "rest": "0 deg"}}
+    ]
+    ```
 * The top-level **`timeline`** may be empty; steps in it are built in the design's own component.
 * Copies can't be mirror images of their component: turn the part instead, or make a separate component. Parts that differ in any size are separate components.
-* Fusion doesn't move a placed copy when a parameter changes. When a parameter an instance's `position` or `rotate` depends on is changed from VibeShaper's parameter list, VibeShaper rebuilds the design so the copies move; a change made in Fusion's own Change Parameters dialog doesn't move them.
+* Fusion doesn't move a placed copy or update as-built joint origins/limits when a parameter changes. When a parameter an instance's `position`/`rotate` or a joint's `origin`/`limits`/initial values depends on is changed from VibeShaper's parameter list, VibeShaper rebuilds the design so they update; a change made in Fusion's own Change Parameters dialog doesn't move them.
 * Part Design documents hold a single component, so a design with `components` can't be built there.
 
 ### 5.16. Bill of materials: `bom` and `material`
@@ -458,7 +520,7 @@ Items come from three places:
 * **`whole`** *(optional boolean)*: This item is the bought part itself, so its component isn't also listed as a part to make. Shapes set it.
 * **`note`**, **`link`** *(optional strings)*: A rating or a seller's model number, and where to buy it.
 
-A component's items, and the items of the shapes in its timeline, count once per instance. A shape's items also count once per copy that a later `circular_pattern` or `linear_pattern` makes of it. A component (or a single-part design) that no item marks as `whole` is listed under **Made**, once per instance, with its **`material`** (an optional string on the component, e.g. `"PETG"`) as the note.
+A component's items, and the items of the shapes in its timeline, count once per instance. A shape's items also count once per copy that a later `circular_pattern` or `linear_pattern` makes of it. A component (or a single-part design) that no item marks as `whole` is listed under **Made**, once per instance, with its **`material`** (an optional string on the design or component, e.g. `"PETG"`, `"Brass"`, `"Aluminum 6061"`) as the note—and VibeShaper also assigns that physical material (and optional **`color`** appearance) directly in Fusion 360.
 
 ---
 

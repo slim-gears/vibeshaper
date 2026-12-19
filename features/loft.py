@@ -23,6 +23,7 @@ class LoftFeature(BaseFeature):
     name = 'Loft'
     order = 125
     target_key = None
+    fusion_kind = 'Loft'
     schema = {
         'sketches': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 2},
         'rails': {'type': 'array', 'items': {'type': 'string'}},
@@ -104,12 +105,45 @@ class LoftFeature(BaseFeature):
                     profs.add(sk.profiles.item(k))
                 sections.add(profs)
 
+        guide_sketches = []
         if 'centerline' in step:
             cid = step['centerline']
-            inp.centerLineOrRails.addCenterLine(_guide_path(ctx.root, ctx.sketches[cid], cid))
+            c_sk = ctx.sketches[cid]
+            inp.centerLineOrRails.addCenterLine(_guide_path(ctx.root, c_sk, cid))
+            guide_sketches.append(c_sk)
         elif 'rails' in step:
             for rid in step['rails']:
-                inp.centerLineOrRails.addRail(_guide_path(ctx.root, ctx.sketches[rid], rid))
+                r_sk = ctx.sketches[rid]
+                inp.centerLineOrRails.addRail(_guide_path(ctx.root, r_sk, rid))
+                guide_sketches.append(r_sk)
 
         feat = lofts.add(inp)
+        for g_sk in guide_sketches:
+            h.try_call(setattr, g_sk, 'isLightBulbOn', False)
+            h.try_call(setattr, g_sk, 'isVisible', False)
         ctx.add_feature(step, feat)
+
+    def sync_step(self, step, entity, ctx):
+        return ctx.sync_mode(step, entity, 'new_body')
+
+    def extract_step(self, entity, ctx):
+        out = []
+        sec_ids = []
+        for sec in ctx.items(ctx.get(entity, 'loftSections')):
+            ent = ctx.get(sec, 'entity')
+            sk = ctx.get(ent, 'parentSketch')
+            if sk is None:
+                for p in ctx.items(ent):
+                    sk = ctx.get(p, 'parentSketch')
+                    if sk is not None:
+                        break
+            sid = ctx.ensure_sketch_id(sk, out)
+            if sid and sid not in sec_ids:
+                sec_ids.append(sid)
+        if len(sec_ids) < 2:
+            return []
+        mode = ctx.read_mode(entity, 'new_body')
+        fid = ctx.slug_id(ctx.get(entity, 'name') or 'loft', 'loft', False)
+        ctx.register_id(entity, fid, False)
+        out.append({'op': self.op, 'id': fid, 'sketches': sec_ids, 'mode': mode})
+        return out

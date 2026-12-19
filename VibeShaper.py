@@ -22,7 +22,7 @@ import traceback
 import adsk.core
 import adsk.fusion
 
-from . import bom, chat, dsl, features, llm, providers, services, shapes, userdata
+from . import bom, chat, dsl, features, joints, llm, materials, providers, services, shapes, userdata
 from . import tools as toolbox
 
 def _reload_plugins(package):
@@ -52,6 +52,7 @@ def _reload_providers():
     _reload_plugins(providers)
 
 
+importlib.reload(materials)
 _reload_plugins(features)  # before dsl, which reads the features when it loads
 _reload_plugins(shapes)  # before dsl, which reads the shapes when it loads
 importlib.reload(dsl)  # pick up edits on add-in Stop/Run without restarting Fusion
@@ -480,8 +481,29 @@ def _job_target():
     return c, t
 
 
+_progress_dlg = None
+
+
+def _panel_visible():
+    pal = _palette()
+    return bool(pal is not None and getattr(pal, 'isVisible', False) is True)
+
+
+def _hide_progress_dialog():
+    global _progress_dlg
+    dlg = _progress_dlg
+    _progress_dlg = None
+    if dlg is None:
+        return
+    try:
+        dlg.hide()
+    except Exception:
+        pass
+
+
 def _finish_job(service_result=None):
     _job['active'] = False
+    _hide_progress_dialog()
     slot = _job.pop('service_slot', None)
     if slot is not None:
         slot['result'] = service_result or {'ok': False, 'error': 'Build did not complete.'}
@@ -607,34 +629,133 @@ def _job_toolkits():
     return [k for k in (toolbox.get_toolkit(i) for i in _job.get('toolkits') or ()) if k]
 
 
-def _tool_context(toolkit, design, store):
-    """A toolkit's view: the app, the design, and its own saved state for this document."""
+def _tool_context(toolkit, design, store, progress=None):
+    """A toolkit's view: the app, the design, its saved state for this document, and optional progress."""
     state = store.tool_state.setdefault(toolkit.id, {}) if store is not None else {}
-    return toolbox.ToolContext(_app(), design, state)
+    return toolbox.ToolContext(_app(), design, state, progress=progress)
 
 
-def _service_main_call(op, payload=None, timeout=TOOL_TIMEOUT):
+def _dialog_progress(heading='VibeShaper', slot=None, force_dialog=False, check_job=None, on_step=None):
+    """Create a `progress(done, total, label)` callback backed by Fusion's dedicated ProgressDialog.
+
+    The dialog is created lazily on the first `progress(...)` call (so fast tools that never report
+    progress never flash a window) and closed by calling `progress.close()` in a `finally:` block.
+    When `force_dialog=False`, the dialog is suppressed while the VibeShaper side-panel is visible.
+    """
+    dlg_state = {'dlg': None, 'max': None}
+
+    def _update_dialog(done, total, text):
+        global _progress_dlg
+        if not force_dialog and _panel_visible():
+            if dlg_state['dlg'] is not None:
+                dlg_state['dlg'] = None
+                _hide_progress_dialog()
+            return False
+        try:
+            ui = _app().userInterface
+            create_dlg = getattr(ui, 'createProgressDialog', None)
+            if create_dlg is None:
+                return False
+            t_max = max(1, int(total or 1))
+            d_val = max(0, min(int(done or 0), t_max))
+            pct = int(round(100.0 * d_val / t_max))
+            msg = f'Step {d_val} of {t_max} ({pct}%)\n{text}' if total and int(total) > 1 else text
+            dlg = dlg_state['dlg']
+            if dlg is None:
+                dlg = create_dlg()
+                try:
+                    dlg.isBackgroundTranslucent = False
+                except Exception:
+                    pass
+                try:
+                    dlg.isCancelButtonShown = True
+                    dlg.cancelButtonText = 'Stop'
+                except Exception:
+                    pass
+                dlg.show(heading, msg, 0, t_max, 0)
+                dlg_state['dlg'] = dlg
+                dlg_state['max'] = t_max
+                _progress_dlg = dlg
+            else:
+                if dlg_state['max'] != t_max:
+                    try:
+                        dlg.maximumValue = t_max
+                    except Exception:
+                        pass
+                    dlg_state['max'] = t_max
+                dlg.message = msg
+            dlg.progressValue = d_val
+            return bool(getattr(dlg, 'wasCancelled', False))
+        except Exception:
+            return False
+
+    def progress(done, total, label):
+        if check_job is not None and _job.get('id') != check_job:
+            raise InterruptedError('Build stopped')
+        text = str(label)
+        cancelled = _update_dialog(done, total, text)
+        if on_step is not None:
+            on_step(done, total, text)
+        eff_slot = slot if slot is not None else (_job.get('service_slot') if check_job is not None else None)
+        if eff_slot is not None:
+            eff_slot['last_activity'] = time.time()
+            cb = eff_slot.get('on_progress')
+            if cb is not None:
+                try:
+                    cb(done, total, text)
+                except Exception:
+                    pass
+        try:
+            for _ in range(3):
+                if check_job is not None and _job.get('id') != check_job:
+                    break
+                adsk.doEvents()
+        except Exception:
+            pass
+        dlg = dlg_state['dlg']
+        if cancelled or (dlg is not None and bool(getattr(dlg, 'wasCancelled', False))):
+            raise InterruptedError('Stopped by user')
+        if check_job is not None and _job.get('id') != check_job:
+            raise InterruptedError('Build stopped')
+
+    def close():
+        if dlg_state['dlg'] is not None:
+            dlg_state['dlg'] = None
+            _hide_progress_dialog()
+
+    progress.close = close
+    return progress
+
+
+def _service_main_call(op, payload=None, timeout=TOOL_TIMEOUT, on_progress=None):
     """Marshal a service request from a background thread onto Fusion's main thread and wait for the result."""
     key = next(_tool_keys)
-    slot = {'event': threading.Event(), 'result': None}
+    slot = {'event': threading.Event(), 'result': None, 'on_progress': on_progress, 'last_activity': time.time()}
     _tool_waits[key] = slot
     req = {'key': key, 'service_op': op, 'payload': dict(payload or {})}
     _app().fireCustomEvent(TOOL_EVENT_ID, json.dumps(req))
-    end = time.time() + timeout
     while not slot['event'].wait(0.05):
-        if time.time() > end:
+        if time.time() - slot['last_activity'] > timeout:
             _tool_waits.pop(key, None)
             return {'error': 'Fusion 360 did not answer in time.'}
     return slot['result']
 
 
-def _sync_active_version(design, store):
-    """Deterministically sync manual Fusion 360 edits into the active chat's current version in-place."""
+def _sync_active_version(design, store, chat_id=None):
+    """Deterministically sync manual Fusion 360 edits into the active (or specified) chat's current version in-place."""
     if _busy():
         return {'ok': False, 'error': 'Wait for the current build to finish.'}
     if not design or not store:
         return {'ok': False, 'error': 'No Fusion 360 design is open.'}
-    c = store.active()
+    if chat_id:
+        c = store.get(chat_id)
+        if c is None:
+            return {'ok': False, 'code': 'chat_not_found',
+                    'error': f'Chat "{chat_id}" does not exist in the active document.',
+                    **_doc_meta(design)}
+        store.switch(c.id)
+    else:
+        c = store.active()
     v = (_live_version(c, design) or c.current_version()) if c else None
     if not c or not v:
         return {'ok': False, 'error': 'There is no built design to sync yet.'}
@@ -656,7 +777,7 @@ def _sync_active_version(design, store):
         _emit_chat(c)
         if _bom_target.get('chat_id') in (None, c.id):
             _refresh_bom()
-    return res
+    return {**res, 'chat_id': c.id, **_doc_meta(design)}
 
 
 def _first_selected_entity():
@@ -721,12 +842,285 @@ def _import_into_chat(design, store, target_entity=None, new_chat=False):
     _emit_state()
     if _bom_target.get('chat_id') in (None, c.id):
         _refresh_bom()
-    return {**res, 'chat_id': c.id, 'version': v['n']}
+    return {**res, 'chat_id': c.id, 'version': v['n'], **_doc_meta(design)}
+
+
+def _doc_of(design):
+    doc = getattr(design, 'parentDocument', None) if design is not None else None
+    if doc is not None:
+        return doc
+    try:
+        return getattr(_app(), 'activeDocument', None)
+    except Exception:
+        return None
+
+
+def _document_id(doc):
+    if doc is None:
+        return None
+    try:
+        df = getattr(doc, 'dataFile', None)
+        df_id = getattr(df, 'id', None) if df is not None else None
+        if df_id:
+            return str(df_id)
+    except Exception:
+        pass
+    try:
+        cid = getattr(doc, 'creationId', None)
+        if cid:
+            return str(cid)
+    except Exception:
+        pass
+    try:
+        name = getattr(doc, 'name', None)
+        if name:
+            return f'doc:{name}'
+    except Exception:
+        pass
+    return f'doc:{id(doc)}'
+
+
+def _doc_meta(design):
+    doc = _doc_of(design)
+    if doc is None:
+        return {}
+    out = {}
+    name = getattr(doc, 'name', None)
+    if name:
+        out['document'] = str(name)
+    did = _document_id(doc)
+    if did:
+        out['document_id'] = did
+    return out
+
+
+def _open_documents(design=None):
+    docs = []
+    try:
+        coll = getattr(_app(), 'documents', None)
+        if coll is not None and hasattr(coll, 'count'):
+            docs = [coll.item(i) for i in range(coll.count)]
+    except Exception:
+        docs = []
+    if not docs:
+        cur = _doc_of(design)
+        if cur is not None:
+            docs = [cur]
+    return docs
+
+
+def _doc_matches(doc, wanted_id):
+    if doc is None or not wanted_id:
+        return False
+    w = str(wanted_id).strip()
+    if _document_id(doc) == w:
+        return True
+    try:
+        cid = getattr(doc, 'creationId', None)
+        if cid and str(cid) == w:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _find_open_doc(wanted_id, design=None):
+    if not wanted_id:
+        return None
+    w = str(wanted_id).strip()
+    docs = _open_documents(design)
+    for d in docs:
+        if _document_id(d) == w:
+            return d
+    for d in docs:
+        if _doc_matches(d, w):
+            return d
+    return None
+
+
+def _same_doc(a, b):
+    """Compare two Fusion Document wrappers safely (SWIG returns distinct Python wrappers per access)."""
+    if a is None or b is None:
+        return False
+    if a is b:
+        return True
+    try:
+        if a == b:
+            return True
+    except Exception:
+        pass
+    da, db = _document_id(a), _document_id(b)
+    return bool(da and db and da == db)
+
+
+def _doc_chats_summary(doc, active_doc, active_store):
+    st = None
+    if _same_doc(doc, active_doc):
+        st = active_store
+    else:
+        try:
+            prods = getattr(doc, 'products', None)
+            des = None
+            if prods is not None and hasattr(prods, 'itemByProductType'):
+                des = prods.itemByProductType('DesignProductType')
+            elif prods is not None and hasattr(prods, 'count'):
+                for i in range(prods.count):
+                    p = prods.item(i)
+                    if isinstance(p, adsk.fusion.Design):
+                        des = p
+                        break
+            if des is not None:
+                attr = des.attributes.itemByName(ATTR_GROUP, ATTR_NAME)
+                if attr and attr.value:
+                    st = chat.ChatStore.from_json(attr.value)
+        except Exception:
+            st = None
+    if not st:
+        return []
+    out = []
+    for ch in st.chats:
+        cv = ch.current_version()
+        out.append({
+            'chat_id': ch.id,
+            'title': ch.title,
+            'version': cv['n'] if cv else None,
+            'active': ch.id == st.active_id,
+        })
+    return out
+
+
+def _list_documents(design, store):
+    active_doc = _doc_of(design)
+    active_id = _document_id(active_doc)
+    active_name = str(getattr(active_doc, 'name', '') or '') if active_doc is not None else ''
+    items = []
+    for d in _open_documents(design):
+        did = _document_id(d)
+        is_act = _same_doc(d, active_doc) or bool(getattr(d, 'isActive', False))
+        item = {
+            'document_id': did,
+            'name': str(getattr(d, 'name', '') or ''),
+            'active': is_act,
+        }
+        for attr_name, key in (('isSaved', 'is_saved'), ('isModified', 'is_modified')):
+            val = getattr(d, attr_name, None)
+            if isinstance(val, bool):
+                item[key] = val
+        chats_info = _doc_chats_summary(d, active_doc, store)
+        if chats_info:
+            item['chats'] = chats_info
+        items.append(item)
+    return {
+        'active_document': active_name,
+        'active_document_id': active_id,
+        'documents': items,
+    }
+
+
+def _activate_document(wanted_id, design):
+    if _busy():
+        return {'ok': False, 'error': 'Wait for the current build to finish before switching documents.'}
+    w = str(wanted_id or '').strip()
+    if not w:
+        return {'ok': False, 'error': 'document_id is required.'}
+    target = _find_open_doc(w, design)
+    if target is None:
+        open_desc = ', '.join(
+            f'"{getattr(d, "name", "")}" ({_document_id(d)})' for d in _open_documents(design)
+        ) or 'none'
+        return {
+            'ok': False,
+            'code': 'document_not_found',
+            'error': f'No open Fusion 360 document matches document_id="{w}". Open documents: {open_desc}.',
+        }
+    active_doc = _doc_of(design)
+    if _same_doc(target, active_doc):
+        return {
+            'ok': True,
+            'already_active': True,
+            'document': str(getattr(target, 'name', '') or ''),
+            'document_id': _document_id(target),
+        }
+    try:
+        ok = target.activate()
+    except Exception as e:
+        return {'ok': False, 'error': f'Failed to activate document "{getattr(target, "name", w)}": {e}'}
+    if ok is False:
+        return {'ok': False, 'error': f'Fusion 360 refused to activate document "{getattr(target, "name", w)}".'}
+    _store(reload=True)
+    _emit_state()
+    _bom_target['chat_id'] = None
+    _bom_target['version_n'] = None
+    _refresh_bom()
+    return {
+        'ok': True,
+        'document': str(getattr(target, 'name', '') or ''),
+        'document_id': _document_id(target),
+    }
+
+
+def _check_target_doc(design, requested_doc_id, require_doc_id=False):
+    """Verify `requested_doc_id` matches the active Fusion document; return an error dict on mismatch or None."""
+    active_doc = _doc_of(design)
+    active_id = _document_id(active_doc)
+    active_name = str(getattr(active_doc, 'name', '') or '') if active_doc is not None else ''
+    req = str(requested_doc_id or '').strip()
+    if not req:
+        if require_doc_id:
+            return {
+                'ok': False,
+                'code': 'document_id_required',
+                'error': (
+                    f'document_id is required to prevent writing to the wrong Fusion 360 document. '
+                    f'Active document is "{active_name}" (document_id="{active_id}"). '
+                    f'Call list_documents or get_overview first and pass document_id.'
+                ),
+                'active_document': active_name,
+                'active_document_id': active_id,
+            }
+        return None
+    if active_id and active_id == req:
+        return None
+    # Unsaved-to-saved continuity: allow creationId match unless a different open doc has exact id == req
+    exact_other = next(
+        (d for d in _open_documents(design) if not _same_doc(d, active_doc) and _document_id(d) == req),
+        None,
+    )
+    if exact_other is None and _doc_matches(active_doc, req):
+        return None
+    other_doc = exact_other or _find_open_doc(req, design)
+    if _same_doc(other_doc, active_doc):
+        other_doc = None
+    target_name = str(getattr(other_doc, 'name', '') or '') if other_doc is not None else ''
+    target_desc = f' "{target_name}"' if target_name else ''
+    hint = (
+        f'That document is still open in Fusion 360 — call activate_document(document_id="{req}") '
+        f'or ask the user to switch tabs before retrying.'
+        if other_doc is not None else
+        'That document is not currently open in Fusion 360; ask the user to open or switch to it before retrying.'
+    )
+    return {
+        'ok': False,
+        'code': 'document_mismatch',
+        'error': (
+            f'Active Fusion 360 document is "{active_name}" (document_id="{active_id}"), '
+            f'not target document{target_desc} (document_id="{req}"). {hint}'
+        ),
+        'active_document': active_name,
+        'active_document_id': active_id,
+        'requested_document_id': req,
+        'target_document': target_name or None,
+        'target_is_open': other_doc is not None,
+    }
 
 
 def _handle_service_op(op, payload, slot):
     """Main thread: execute a service host operation. Return (result, defer_slot_signal)."""
     design, store = _active_design(), _store()
+    if op == 'list_documents':
+        return _list_documents(design, store), False
+    if op == 'activate_document':
+        return _activate_document(payload.get('document_id'), design), False
     if op == 'tool':
         if not design:
             return {'error': 'No Fusion 360 design is open.'}, False
@@ -736,7 +1130,11 @@ def _handle_service_op(op, payload, slot):
         kit = toolbox.owner(name, local_kits)
         if not kit:
             return {'error': f'There is no tool called "{name}".'}, False
-        res = toolbox.run(kit, name, targs, _tool_context(kit, design, store))
+        prog = _dialog_progress(heading='VibeShaper — Inspecting', slot=slot, force_dialog=True)
+        try:
+            res = toolbox.run(kit, name, targs, _tool_context(kit, design, store, progress=prog))
+        finally:
+            prog.close()
         _save_store_later()
         return res, False
     if op == 'get_current_dsl':
@@ -745,9 +1143,9 @@ def _handle_service_op(op, payload, slot):
         c = store.active()
         v = c.current_version() if c else None
         if not c or not v:
-            return {'error': 'There is no built VibeShaper design in the active chat yet.'}, False
+            return {'error': 'There is no built VibeShaper design in the active chat yet.', **_doc_meta(design)}, False
         return {
-            'ok': True, 'chat_id': c.id, 'title': c.title,
+            'ok': True, **_doc_meta(design), 'chat_id': c.id, 'title': c.title,
             'version': v['n'], 'placement': v.get('placement'),
             'feature_count': v.get('feature_count', 0),
             'parameters': v['dsl'].get('parameters', {}),
@@ -758,17 +1156,36 @@ def _handle_service_op(op, payload, slot):
             return {'error': 'Wait for the current build to finish.'}, False
         if not design or not store:
             return {'error': 'No Fusion 360 design is open.'}, False
-        c = store.active()
+        err = _check_target_doc(design, payload.get('document_id'), bool(payload.get('require_document_id')))
+        if err:
+            return err, False
+        chat_id = str(payload.get('chat_id') or '').strip()
+        if chat_id:
+            c = store.get(chat_id)
+            if c is None:
+                return {'ok': False, 'code': 'chat_not_found',
+                        'error': f'Chat "{chat_id}" does not exist in the active document.',
+                        **_doc_meta(design)}, False
+            store.switch(c.id)
+        else:
+            c = store.active()
         v = c.current_version() if c else None
         if not c or not v:
-            return {'error': 'There is no built design yet.'}, False
+            return {'error': 'There is no built design yet.', **_doc_meta(design)}, False
         name, expr = str(payload.get('name') or ''), str(payload.get('expression') or '').strip()
-        fusion_name = v.get('param_map', {}).get(name, name)
+        pmap = v.get('param_map') or {}
+        if name not in (v.get('dsl') or {}).get('parameters', {}):
+            rev_pmap = {fn: dn for dn, fn in pmap.items()}
+            if name in rev_pmap:
+                name = rev_pmap[name]
+        fusion_name = pmap.get(name, name)
         p = design.userParameters.itemByName(fusion_name)
         if not p:
             return {'error': f'Parameter "{fusion_name}" is not in the design.'}, False
         if not design.unitsManager.isValidExpression(expr, p.unit):
             return {'error': f'"{expr}" is not a valid {p.unit or "number"} expression.'}, False
+        if name not in (v.get('dsl') or {}).get('parameters', {}):
+            return {'error': f'Parameter "{name}" is not in the current DSL.'}, False
         p.expression = expr
         d = c.set_param_in_current(name, expr)
         _save_store()
@@ -780,14 +1197,25 @@ def _handle_service_op(op, payload, slot):
             _emit_chat(c)
             _prepare_build(c, t, confirmed=True)
             return None, True
-        return {'ok': True, 'name': name, 'expression': expr, 'version': v['n']}, False
+        return {'ok': True, 'name': name, 'expression': expr, 'version': v['n'],
+                'chat_id': c.id, **_doc_meta(design)}, False
     if op == 'get_bom':
         if not design or not store:
             return {'error': 'No Fusion 360 design is open.'}, False
-        return _bom_payload(), False
+        return {**_bom_payload(), **_doc_meta(design)}, False
     if op == 'sync_dsl':
-        return _sync_active_version(design, store), False
+        if not design or not store:
+            return {'ok': False, 'error': 'No Fusion 360 design is open.'}, False
+        err = _check_target_doc(design, payload.get('document_id'), bool(payload.get('require_document_id')))
+        if err:
+            return err, False
+        return _sync_active_version(design, store, chat_id=str(payload.get('chat_id') or '').strip() or None), False
     if op == 'import_dsl':
+        if not design or not store:
+            return {'ok': False, 'error': 'No Fusion 360 design is open.'}, False
+        err = _check_target_doc(design, payload.get('document_id'), bool(payload.get('require_document_id')))
+        if err:
+            return err, False
         target_ent = None
         comp_name = str(payload.get('component') or '').strip()
         if comp_name and design:
@@ -808,29 +1236,62 @@ def _handle_service_op(op, payload, slot):
             return {'ok': False, 'error': 'VibeShaper is currently busy with another build.'}, False
         if not design or not store:
             return {'ok': False, 'error': 'Open a Fusion 360 design first.'}, False
+        err = _check_target_doc(design, payload.get('document_id'), bool(payload.get('require_document_id')))
+        if err:
+            return err, False
         raw = payload.get('dsl')
-        text = raw if isinstance(raw, str) else json.dumps(raw)
+        src_path = str(payload.get('path') or '').strip()
+        base_dir = payload.get('base_dir')
         try:
-            d = _parse_dsl(text)
+            if src_path:
+                d = dsl.load(src_path)
+                dsl.validate(json.loads(json.dumps(d)))
+            elif raw is not None:
+                text = raw if isinstance(raw, str) else json.dumps(raw)
+                d = _parse_dsl(text, base_dir=base_dir)
+            else:
+                raise ValueError('provide either "dsl" or "path"')
         except Exception as e:
             return {'ok': False, 'error': f'DSL validation failed: {e}'}, False
-        c = store.new_chat() if payload.get('new_chat') else store.ensure_active()
+        chat_id = str(payload.get('chat_id') or '').strip()
+        if payload.get('new_chat'):
+            c = store.new_chat()
+        elif chat_id:
+            c = store.get(chat_id)
+            if c is None:
+                return {'ok': False, 'code': 'chat_not_found',
+                        'error': f'Chat "{chat_id}" does not exist in the active document.',
+                        **_doc_meta(design)}, False
+            store.switch(c.id)
+        else:
+            c = store.ensure_active()
         if payload.get('mode') in BUILD_MODES:
             c.target['mode'] = payload['mode']
         c.add_user_turn(json.dumps(d))
         t = c.add_assistant_turn('json')
-        _new_job(c, t, provider_id='-', model='', messages=None, dsl=d, replace=True, service_slot=slot)
-        _emit_chat(c)
+        _new_job(c, t, provider_id='-', model='', messages=None, dsl=d, replace=True,
+                 force_rebuild=bool(payload.get('force_rebuild', False)), service_slot=slot)
+        if payload.get('new_chat') or chat_id:
+            _emit_state()
+        else:
+            _emit_chat(c)
         _prepare_build(c, t, confirmed=True)
         return None, True
     return {'error': f'Unknown service operation "{op}".'}, False
 
 
-def _validate_dsl_any(raw):
+def _validate_dsl_any(raw=None, path=None, base_dir=None):
     try:
-        d = json.loads(raw) if isinstance(raw, str) else json.loads(json.dumps(raw))
+        src_path = str(path or '').strip()
+        if src_path:
+            d = dsl.load(src_path)
+        elif raw is not None:
+            d = json.loads(raw) if isinstance(raw, str) else json.loads(json.dumps(raw))
+            d = dsl.resolve_includes(d, base_dir=base_dir)
+        else:
+            raise ValueError('provide either "dsl" or "path"')
         dsl.validate(json.loads(json.dumps(d)))
-        steps = len(d.get('timeline') or []) + sum(len(c.get('timeline') or []) for c in d.get('components') or [])
+        steps = dsl.count_steps(d)
         return {'valid': True, 'steps': steps, 'parameters': len(d.get('parameters') or {})}
     except Exception as e:
         return {'valid': False, 'error': str(e)}
@@ -840,17 +1301,36 @@ def _service_host():
     local_kits = [k for k in toolbox.get_all_toolkits() if getattr(k, 'main_thread', True)]
     return services.ServiceHost(
         tools=lambda: toolbox.specs(local_kits),
-        run_tool=lambda name, args: _service_main_call('tool', {'name': name, 'args': args}),
+        run_tool=lambda name, args, on_progress=None: _service_main_call(
+            'tool', {'name': name, 'args': args}, timeout=120, on_progress=on_progress,
+        ),
         dsl_spec=lambda: llm.SYSTEM,
         validate_dsl=_validate_dsl_any,
-        build_dsl=lambda raw, new_chat=False, mode=None: _service_main_call(
-            'build_dsl', {'dsl': raw, 'new_chat': bool(new_chat), 'mode': mode}, timeout=60),
+        build_dsl=lambda raw=None, new_chat=False, mode=None, document_id=None, chat_id=None, require_document_id=False, on_progress=None, path=None, base_dir=None, force_rebuild=False: _service_main_call(
+            'build_dsl',
+            {'dsl': raw, 'path': path, 'base_dir': base_dir, 'new_chat': bool(new_chat), 'mode': mode,
+             'force_rebuild': bool(force_rebuild),
+             'document_id': document_id, 'chat_id': chat_id, 'require_document_id': bool(require_document_id)},
+            timeout=120, on_progress=on_progress,
+        ),
         get_current_dsl=lambda: _service_main_call('get_current_dsl'),
-        set_parameter=lambda name, expr: _service_main_call('set_parameter', {'name': name, 'expression': expr}),
+        set_parameter=lambda name, expr, document_id=None, chat_id=None, require_document_id=False: _service_main_call(
+            'set_parameter',
+            {'name': name, 'expression': expr,
+             'document_id': document_id, 'chat_id': chat_id, 'require_document_id': bool(require_document_id)},
+        ),
         get_bom=lambda: _service_main_call('get_bom'),
-        sync_dsl=lambda: _service_main_call('sync_dsl'),
-        import_dsl=lambda component=None, new_chat=False: _service_main_call(
-            'import_dsl', {'component': component, 'new_chat': bool(new_chat)}),
+        sync_dsl=lambda document_id=None, chat_id=None, require_document_id=False: _service_main_call(
+            'sync_dsl',
+            {'document_id': document_id, 'chat_id': chat_id, 'require_document_id': bool(require_document_id)},
+        ),
+        import_dsl=lambda component=None, new_chat=False, document_id=None, require_document_id=False: _service_main_call(
+            'import_dsl',
+            {'component': component, 'new_chat': bool(new_chat),
+             'document_id': document_id, 'require_document_id': bool(require_document_id)},
+        ),
+        list_documents=lambda: _service_main_call('list_documents'),
+        activate_document=lambda document_id: _service_main_call('activate_document', {'document_id': document_id}),
         log=_log,
     )
 
@@ -1026,32 +1506,28 @@ class _BuildCreated(adsk.core.CommandCreatedEventHandler):
         _keep(_BuildFailed(), cmd.executeFailed)
 
 
-def _build_progress(c, t, job_id=None):
-    """progress(done, total, label) for dsl.execute: the panel shows a bar with the current step.
-    The build runs on Fusion's main thread, and the panel only receives messages while Fusion's
-    event loop runs, so each step lets it run a few times."""
+def _build_progress(c, t, job_id=None, title=''):
+    """progress(done, total, label) for dsl.execute: updates VibeShaper's dedicated Fusion
+    ProgressDialog (when the VibeShaper panel is closed), the VibeShaper side panel (when open),
+    and any waiting service progress callback."""
     expected = _job.get('id') if job_id is None else job_id
-
-    def progress(done, total, label):
-        if _job.get('id') != expected:
-            raise InterruptedError('Build stopped')
-        _emit({'type': 'stream', 'chat_id': c.id, 'turn_id': t['id'],
-               'progress': {'done': done, 'total': total, 'label': str(label)}})
-        try:
-            for _ in range(3):
-                if _job.get('id') != expected:
-                    break
-                adsk.doEvents()
-        except Exception:
-            pass
-        if _job.get('id') != expected:
-            raise InterruptedError('Build stopped')
-    return progress
+    heading = f'VibeShaper — {title}' if title else 'VibeShaper'
+    return _dialog_progress(
+        heading=heading,
+        force_dialog=False,
+        check_job=expected,
+        on_step=lambda done, total, text: _emit({
+            'type': 'stream', 'chat_id': c.id, 'turn_id': t['id'],
+            'progress': {'done': done, 'total': total, 'label': text},
+        }),
+    )
 
 
 class _BuildExecute(adsk.core.CommandEventHandler):
     def notify(self, args):
+        importlib.reload(materials)
         _reload_plugins(features)  # live hot-load feature/entity plugin edits
+        _reload_plugins(joints)  # live hot-load joint plugin edits
         _reload_plugins(shapes)  # live hot-load shape plugin edits
         importlib.reload(dsl)  # live hot-load dsl.py edits without restarting add-in
         job_id = _job.get('id')
@@ -1060,42 +1536,62 @@ class _BuildExecute(adsk.core.CommandEventHandler):
         if not job_id or not t or not d:
             return
         _job['build_failed_handled'] = False
-        stage = 'replace'
+        stage = 'place'
         occ = None
-        progress = _build_progress(c, t, job_id)
+        progress = _build_progress(c, t, job_id, title=_component_name(c, d))
         try:
             design = _design()
             prev = _live_version(c, design)
             replaced = None
-            if _job.get('replace') and prev:
-                progress(0, 1, f'Removing v{prev["n"]}')
-                removed = dsl.delete_version(design, prev['group_name'], list(prev.get('param_map', {}).values()),
-                                             prev.get('occurrences', []), prev.get('synced_tokens', ()))
-                if removed:
-                    replaced = prev['n']
-                if removed == 'suppressed':
-                    _log(f'VibeShaper: Fusion would not delete v{prev["n"]}; suppressed it instead')
-            stage = 'place'
             mode = _mode(c)
             comp = None
             placement = {'mode': 'new_body', 'label': None}
             if mode == 'component' and dsl.supports_components(design):
                 try:
-                    occ = dsl.ensure_component(design, c.target.get('occ'), _component_name(c, d))
+                    last_v = prev or c.current_version()
+                    prev_label = (last_v.get('placement') or {}).get('label') if last_v else None
+                    occ = dsl.ensure_component(design, c.target.get('occ'), _component_name(c, d), prev_name=prev_label)
                     comp = occ.component
                     placement = {'mode': mode, 'label': comp.name}
                 except dsl.ComponentsNotAllowed:
                     _log('VibeShaper: this document holds one component; building as new bodies')
-            stage = 'build'
             n = (c.versions[-1]['n'] + 1) if c.versions else 1
-            info = dsl.execute(design, d, group_name=c.group_name(n), comp=comp, progress=progress)
+            info = None
+            can_delta = (
+                _job.get('replace') and prev and not _job.get('force_rebuild')
+                and bool(prev.get('manifest')) and not prev.get('synced_tokens')
+                and ((prev.get('placement') or {}).get('mode') in (None, placement['mode']))
+            )
+            if can_delta:
+                stage = 'build'
+                try:
+                    info = dsl.apply_delta(design, prev, d, group_name=c.group_name(n), comp=comp, progress=progress)
+                    replaced = prev['n']
+                except dsl.DeltaFallback as df:
+                    _log(f'VibeShaper: incremental delta fallback ({df}); doing full rebuild')
+                    info = None
+            if info is None:
+                stage = 'replace'
+                if _job.get('replace') and prev:
+                    progress(0, 1, f'Removing v{prev["n"]}')
+                    removed = dsl.delete_version(design, prev['group_name'], list(prev.get('param_map', {}).values()),
+                                                 prev.get('occurrences', []), prev.get('synced_tokens', ()))
+                    if removed:
+                        replaced = prev['n']
+                    if removed == 'suppressed':
+                        _log(f'VibeShaper: Fusion would not delete v{prev["n"]}; suppressed it instead')
+                stage = 'build'
+                info = dsl.execute(design, d, group_name=c.group_name(n), comp=comp, progress=progress)
             if _job.get('id') != job_id:
                 raise InterruptedError('Build stopped')
         except InterruptedError:
             _job['build_failed_handled'] = True
             args.executeFailed = True  # Fusion rolls back the whole command, including the delete
+            t['status'] = 'stopped'
+            _finish_job({'ok': False, 'error': 'Build stopped by user.'})
             _log('VibeShaper: build stopped by user')
             _save_store_later()
+            _emit_chat(c)
             return
         except Exception:
             _job['build_failed_handled'] = True
@@ -1112,13 +1608,15 @@ class _BuildExecute(adsk.core.CommandEventHandler):
             else:
                 _handle_build_failure(err)
             return
+        finally:
+            progress.close()
 
         source = {'model': 'model', 'json': 'json', 'restore': 'restore'}.get(t.get('kind'), 'model')
         if occ is not None:
             c.target['occ'] = occ.entityToken
         v = c.add_version(d, source, group_name=info['group_name'], param_map=info['param_map'],
                           feature_count=info['feature_count'], placement=placement,
-                          occurrences=info.get('occurrences'))
+                          occurrences=info.get('occurrences'), manifest=info.get('manifest'))
         t.update(status='done', version=v['n'], replaced=replaced)
         if t.get('kind') == 'model':
             c.commit_model_success(t, d)
@@ -1126,10 +1624,13 @@ class _BuildExecute(adsk.core.CommandEventHandler):
             c.note_manual_design(d)
         _log(f'VibeShaper: built v{v["n"]} (attempt {_job.get("builds", 0) + 1})')
         _log_transcript(d, None)
-        _finish_job({
-            'ok': True, 'chat_id': c.id, 'title': c.title, 'version': v['n'],
+        res_payload = {
+            'ok': True, **_doc_meta(design), 'chat_id': c.id, 'title': c.title, 'version': v['n'],
             'replaced': replaced, 'feature_count': v['feature_count'], 'placement': placement,
-        })
+        }
+        if info.get('delta'):
+            res_payload['delta'] = info['delta']
+        _finish_job(res_payload)
         _save_store_later()
         _emit_chat(c)
         if _bom_target.get('chat_id') in (None, c.id):
@@ -1253,7 +1754,11 @@ def _start_model_turn(c, t, text, review=False):
         design, store = _active_design(), _store()
         if design:
             for k in kits:
-                snap = toolbox.review(k, _tool_context(k, design, store))
+                prog = _dialog_progress(heading='VibeShaper — Inspecting', force_dialog=True)
+                try:
+                    snap = toolbox.review(k, _tool_context(k, design, store, progress=prog))
+                finally:
+                    prog.close()
                 if not snap:
                     continue
                 reviewed_kit_ids.add(k.id)
@@ -1285,9 +1790,10 @@ def _design_summary(toolkits):
     return '\n\n'.join(p for p in parts if p)
 
 
-def _parse_dsl(text):
+def _parse_dsl(text, base_dir=None):
     d = json.loads(text)
-    dsl.validate(json.loads(text))  # validate a copy; validate() may fill in defaults
+    d = dsl.resolve_includes(d, base_dir=base_dir)
+    dsl.validate(json.loads(json.dumps(d)))  # validate a copy; validate() may fill in defaults
     return d
 
 
@@ -1407,6 +1913,30 @@ def _act_apply_json(data):
     _start_json_turn(c, t, d)
 
 
+def _act_open_json(_data):
+    if _busy():
+        return
+    store = _store()
+    if not store:
+        return _toast('Open a design first')
+    ui = _app().userInterface
+    dlg = ui.createFileDialog()
+    dlg.title = 'Open VibeShaper Design'
+    dlg.filter = 'VibeShaper / JSON (*.json;*.vshaper);;JSON file (*.json);;VibeShaper Design (*.vshaper);;All files (*.*)'
+    if dlg.showOpen() != adsk.core.DialogResults.DialogOK or not getattr(dlg, 'filename', ''):
+        return
+    src = pathlib.Path(dlg.filename)
+    try:
+        d = dsl.load(src)
+        dsl.validate(json.loads(json.dumps(d)))
+    except Exception as e:
+        return _toast(f'Invalid JSON ({src.name}): {e}')
+    c = store.ensure_active()
+    c.add_user_turn(json.dumps(d))
+    t = c.add_assistant_turn('json')
+    _start_json_turn(c, t, d)
+
+
 def _act_save_json(data):
     text = str(data.get('text', '')).strip()
     if not text:
@@ -1438,9 +1968,9 @@ def _insert_dsl_file(path):
     """Read, validate, and build a .vshaper / .json DSL file into a new chat in the active design."""
     if _busy():
         return _toast('Wait for the current build, or stop it first')
-    p = pathlib.Path(path)
-    text = p.read_text(encoding='utf-8-sig')
-    d = _parse_dsl(text)
+    p = pathlib.Path(path).resolve()
+    d = dsl.load(p)
+    dsl.validate(json.loads(json.dumps(d)))
     if not d.get('name') and p.stem:
         d['name'] = p.stem
     _design()
@@ -1507,7 +2037,7 @@ def _act_set_param(data):
 def _act_validate_json(data):
     try:
         d = _parse_dsl(str(data.get('text', '')))
-        _emit({'type': 'json_check', 'ok': True, 'steps': len(d.get('timeline', []))})
+        _emit({'type': 'json_check', 'ok': True, 'steps': dsl.count_steps(d)})
     except Exception as e:
         _emit({'type': 'json_check', 'ok': False, 'error': str(e)})
 
@@ -1742,7 +2272,7 @@ ACTIONS = {
     'set_target': _act_set_target,
     'ready': _act_ready, 'send': _act_send, 'retry': _act_retry, 'review': _act_review,
     'sync': _act_sync, 'import_design': _act_import_design, 'stop': _act_stop,
-    'confirm_replace': _act_confirm_replace, 'apply_json': _act_apply_json, 'save_json': _act_save_json,
+    'confirm_replace': _act_confirm_replace, 'apply_json': _act_apply_json, 'open_json': _act_open_json, 'save_json': _act_save_json,
     'restore_version': _act_restore_version, 'set_param': _act_set_param,
     'validate_json': _act_validate_json, 'new_chat': _act_new_chat, 'switch_chat': _act_switch_chat,
     'delete_chat': _act_delete_chat,

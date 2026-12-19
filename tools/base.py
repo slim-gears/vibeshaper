@@ -22,9 +22,10 @@ class ToolContext:
             VibeShaper keeps it with the document; how and where is not the toolkit's concern.
     """
 
-    def __init__(self, app, design, state=None):
+    def __init__(self, app, design, state=None, progress=None):
         self.app, self.design = app, design
         self.state = state if state is not None else {}
+        self.progress = progress
 
 
 class BaseToolkit:

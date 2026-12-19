@@ -9,6 +9,7 @@ class LinearPatternFeature(BaseFeature):
     op = 'linear_pattern'
     name = 'Linear pattern'
     order = 80
+    fusion_kind = 'RectangularPattern'
     schema = {
         'feature': {'type': 'string'},
         'direction': JS_AXIS,
@@ -84,3 +85,71 @@ class LinearPatternFeature(BaseFeature):
         if 'quantity2' in step:
             n *= round(ev(step['quantity2']))
         return max(n, 1)
+
+    def update_step(self, old_step, new_step, entity, ctx):
+        scalar_keys = ('quantity', 'distance', 'quantity2', 'distance2')
+        if ({k: v for k, v in old_step.items() if k not in scalar_keys}
+                != {k: v for k, v in new_step.items() if k not in scalar_keys}):
+            return False
+        if ('direction2' in old_step) != ('direction2' in new_step):
+            return False
+        qty1 = re.sub(r'\s*(mm|cm|in|deg)\b', '', str(new_step['quantity']).strip()).strip()
+        ok = (ctx.set_param(entity, (('quantityOne',), ('quantity',)), qty1, unit='')
+              and ctx.set_param(entity, (('distanceOne',), ('distance',)), ctx.ex(new_step['distance']), unit='mm'))
+        if 'direction2' in new_step:
+            qty2 = re.sub(r'\s*(mm|cm|in|deg)\b', '', str(new_step['quantity2']).strip()).strip()
+            ok = ok and (
+                ctx.set_param(entity, (('quantityTwo',),), qty2, unit='')
+                and ctx.set_param(entity, (('distanceTwo',),), ctx.ex(new_step['distance2']), unit='mm')
+            )
+        return ok
+
+    def sync_step(self, step, entity, ctx):
+        changed = False
+        q1 = ctx.first_param_expr(entity, (('quantityOne',), ('quantity',)))
+        d1 = ctx.first_param_expr(entity, (('distanceOne',), ('distance',)))
+        q2 = ctx.first_param_expr(entity, (('quantityTwo',),))
+        d2 = ctx.first_param_expr(entity, (('distanceTwo',),))
+        if not q1 and not d1 and ctx.mparams:
+            unitless = [p for p in ctx.mparams if str(ctx.get(p, 'unit') or '') == '']
+            lengths = [p for p in ctx.mparams if str(ctx.get(p, 'unit') or '') in ('mm', 'cm', 'in', 'm')]
+            if unitless:
+                q1 = ctx.get(unitless[0], 'expression')
+                if len(unitless) > 1:
+                    q2 = ctx.get(unitless[1], 'expression')
+            if lengths:
+                d1 = ctx.get(lengths[0], 'expression')
+                if len(lengths) > 1:
+                    d2 = ctx.get(lengths[1], 'expression')
+        if q1 and not ctx.same_expr(step.get('quantity'), ctx.unmap(q1), ''):
+            step['quantity'] = ctx.clean_expr(ctx.unmap(q1), '')
+            changed = True
+        if d1 and not ctx.same_expr(step.get('distance'), ctx.unmap(d1), 'mm'):
+            step['distance'] = ctx.clean_expr(ctx.unmap(d1), 'mm')
+            changed = True
+        if q2 and 'quantity2' in step and not ctx.same_expr(step.get('quantity2'), ctx.unmap(q2), ''):
+            step['quantity2'] = ctx.clean_expr(ctx.unmap(q2), '')
+            changed = True
+        if d2 and 'distance2' in step and not ctx.same_expr(step.get('distance2'), ctx.unmap(d2), 'mm'):
+            step['distance2'] = ctx.clean_expr(ctx.unmap(d2), 'mm')
+            changed = True
+        return changed
+
+    def extract_step(self, entity, ctx):
+        q1 = ctx.first_param_expr(entity, (('quantityOne',), ('quantity',)), unit='') or '2'
+        d1 = ctx.first_param_expr(entity, (('distanceOne',), ('distance',)), unit='mm') or '10 mm'
+        dir1 = ctx.infer_axis(ctx.get(entity, 'directionOneEntity') or ctx.get(entity, 'direction'), 'x')
+        step_lp = {
+            'op': self.op,
+            'direction': dir1,
+            'distance': ctx.clean_expr(ctx.unmap(d1), 'mm'),
+            'quantity': ctx.clean_expr(ctx.unmap(q1), ''),
+        }
+        in_ents = ctx.items(ctx.get(entity, 'inputEntities'))
+        if in_ents:
+            ref = ctx.lookup_feature_id(in_ents[0])
+            if ref:
+                step_lp['feature'] = ref
+        fid = ctx.slug_id(ctx.get(entity, 'name') or 'lin_pattern', 'lin_pattern', False)
+        ctx.register_id(entity, fid, False)
+        return [step_lp]

@@ -15,11 +15,15 @@ try:
     from . import bom as _bom
     from . import dsl as _dsl
     from . import features as _features
+    from . import joints as _joints
+    from . import materials as _materials
     from . import shapes as _shapes
 except ImportError:
     import bom as _bom
     import dsl as _dsl
     import features as _features
+    import joints as _joints
+    import materials as _materials
     import shapes as _shapes
 
 CM = 10.0  # Fusion internal length unit is cm (1 cm = 10 mm)
@@ -223,7 +227,8 @@ def _pull_referenced_user_parameters(
     if not candidate_exprs:
         return added
 
-    blob = repr(params) + repr(d.get('timeline')) + repr(d.get('components')) + repr(d.get('instances'))
+    blob = (repr(params) + repr(d.get('timeline')) + repr(d.get('components'))
+            + repr(d.get('instances')) + repr(d.get('joints')))
     referenced = {w for w in re.findall(r'[A-Za-z_]\w*', blob) if w in candidate_exprs}
     todo = list(referenced)
     while todo:
@@ -885,176 +890,7 @@ def _first_param_expr(
     return None
 
 
-def _sync_feature_step(
-    step: Dict[str, Any],
-    feat: Any,
-    design: Any,
-    params: Dict[str, Any],
-    unmap,
-) -> bool:
-    """Sync modified dimensions or operation modes from a live Fusion feature into `step`."""
-    changed = False
-    op = step.get('op')
-    ev = _bom.Evaluator(params)
-    mparams = _feature_model_params(design, feat)
-
-    # Sync boolean operation mode if present on extrude / revolve / loft / sweep / combine
-    if op in ('extrude', 'revolve', 'loft', 'sweep', 'combine'):
-        raw_op = _get(feat, 'operation')
-        if isinstance(raw_op, int) and raw_op in OPERATION_MODES:
-            live_mode = OPERATION_MODES[raw_op]
-            default_mode = 'join' if op == 'combine' else 'new_body'
-            cur_mode = step.get('mode', default_mode)
-            if live_mode != cur_mode:
-                step['mode'] = live_mode
-                changed = True
-
-    if op == 'extrude':
-        expr = _first_param_expr(
-            feat, mparams,
-            (('extentOne', 'distance'), ('extentDefinition', 'distance'), ('distance',)),
-            role='AlongDistance', unit='mm',
-        ) or _first_param_expr(feat, mparams, ())
-        if expr:
-            u_expr = _clean_expr(unmap(expr), 'mm')
-            ext1 = _get(feat, 'extentOne')
-            if _get(ext1, 'direction') == 1 and not str(u_expr).startswith('-'):
-                u_expr = f'-({u_expr})' if ' ' in str(u_expr) and not re.fullmatch(r'\d+(?:\.\d+)?\s*mm', str(u_expr)) else f'-{u_expr}'
-            if not _same_expr_or_val(step.get('distance'), str(u_expr), ev, 'mm'):
-                step['distance'] = u_expr
-                changed = True
-
-    elif op == 'revolve':
-        expr = _first_param_expr(
-            feat, mparams,
-            (('extentDefinition', 'angle'), ('angle',)),
-            role='angle', unit='deg',
-        ) or _first_param_expr(feat, mparams, ())
-        if expr:
-            u_expr = unmap(expr)
-            old_angle = step.get('angle', '360 deg')
-            if not _same_expr_or_val(old_angle, u_expr, ev, 'deg'):
-                step['angle'] = _clean_expr(u_expr, 'deg')
-                changed = True
-
-    elif op == 'fillet':
-        edge_sets = _items(_get(feat, 'edgeSets'))
-        es0 = edge_sets[0] if edge_sets else None
-        expr = (_get(_get(es0, 'radius'), 'expression') if es0 is not None else None) or _first_param_expr(
-            feat, mparams, (('radius',),), unit='mm',
-        ) or _first_param_expr(feat, mparams, ())
-        if expr:
-            u_expr = unmap(expr)
-            key = 'radius' if 'radius' in step or 'distance' not in step else 'distance'
-            if not _same_expr_or_val(step.get(key), u_expr, ev, 'mm'):
-                step[key] = _clean_expr(u_expr, 'mm')
-                changed = True
-
-    elif op == 'chamfer':
-        edge_sets = _items(_get(feat, 'edgeSets'))
-        es0 = edge_sets[0] if edge_sets else None
-        expr = (_get(_get(es0, 'distance'), 'expression') if es0 is not None else None) or _first_param_expr(
-            feat, mparams, (('distance',),), unit='mm',
-        ) or _first_param_expr(feat, mparams, ())
-        if expr:
-            u_expr = unmap(expr)
-            key = 'distance' if 'distance' in step or 'radius' not in step else 'radius'
-            if not _same_expr_or_val(step.get(key), u_expr, ev, 'mm'):
-                step[key] = _clean_expr(u_expr, 'mm')
-                changed = True
-
-    elif op == 'shell':
-        expr = _first_param_expr(
-            feat, mparams, (('insideThickness',), ('thickness',)), unit='mm',
-        ) or _first_param_expr(feat, mparams, ())
-        if expr:
-            u_expr = unmap(expr)
-            if not _same_expr_or_val(step.get('thickness'), u_expr, ev, 'mm'):
-                step['thickness'] = _clean_expr(u_expr, 'mm')
-                changed = True
-
-    elif op == 'offset_face':
-        expr = _first_param_expr(
-            feat, mparams, (('distance',),), unit='mm',
-        ) or _first_param_expr(feat, mparams, ())
-        if expr:
-            u_expr = unmap(expr)
-            key = 'distance' if 'distance' in step or 'offset' not in step else 'offset'
-            if not _same_expr_or_val(step.get(key), u_expr, ev, 'mm'):
-                step[key] = _clean_expr(u_expr, 'mm')
-                changed = True
-
-    elif op == 'circular_pattern':
-        q_expr = _first_param_expr(feat, mparams, (('quantity',),), role='count', unit='')
-        a_expr = _first_param_expr(feat, mparams, (('totalAngle',),), role='angle', unit='deg')
-        if q_expr:
-            u_q = unmap(q_expr)
-            if not _same_expr_or_val(step.get('quantity'), u_q, ev, ''):
-                step['quantity'] = _clean_expr(u_q, '')
-                changed = True
-        if a_expr:
-            u_a = unmap(a_expr)
-            old_a = step.get('angle', '360 deg')
-            if not _same_expr_or_val(old_a, u_a, ev, 'deg'):
-                step['angle'] = _clean_expr(u_a, 'deg')
-                changed = True
-
-    elif op == 'linear_pattern':
-        q1 = _first_param_expr(feat, mparams, (('quantityOne',), ('quantity',)))
-        d1 = _first_param_expr(feat, mparams, (('distanceOne',), ('distance',)))
-        q2 = _first_param_expr(feat, mparams, (('quantityTwo',),))
-        d2 = _first_param_expr(feat, mparams, (('distanceTwo',),))
-        if not q1 and not d1 and mparams:
-            unitless = [p for p in mparams if str(_get(p, 'unit') or '') == '']
-            lengths = [p for p in mparams if str(_get(p, 'unit') or '') in ('mm', 'cm', 'in', 'm')]
-            if unitless:
-                q1 = _get(unitless[0], 'expression')
-                if len(unitless) > 1:
-                    q2 = _get(unitless[1], 'expression')
-            if lengths:
-                d1 = _get(lengths[0], 'expression')
-                if len(lengths) > 1:
-                    d2 = _get(lengths[1], 'expression')
-        if q1 and not _same_expr_or_val(step.get('quantity'), unmap(q1), ev, ''):
-            step['quantity'] = _clean_expr(unmap(q1), '')
-            changed = True
-        if d1 and not _same_expr_or_val(step.get('distance'), unmap(d1), ev, 'mm'):
-            step['distance'] = _clean_expr(unmap(d1), 'mm')
-            changed = True
-        if q2 and 'quantity2' in step and not _same_expr_or_val(step.get('quantity2'), unmap(q2), ev, ''):
-            step['quantity2'] = _clean_expr(unmap(q2), '')
-            changed = True
-        if d2 and 'distance2' in step and not _same_expr_or_val(step.get('distance2'), unmap(d2), ev, 'mm'):
-            step['distance2'] = _clean_expr(unmap(d2), 'mm')
-            changed = True
-
-    elif op == 'thread':
-        ti = _get(feat, 'threadInfo')
-        desig = _get(ti, 'threadDesignation')
-        if isinstance(desig, str) and desig.strip() and desig.strip() != step.get('designation'):
-            step['designation'] = desig.strip()
-            changed = True
-        is_mod = _get(feat, 'isModeled')
-        if isinstance(is_mod, bool) and is_mod != step.get('modeled', True):
-            step['modeled'] = is_mod
-            changed = True
-
-    elif op == 'combine':
-        keep = _get(feat, 'isKeepToolBodies')
-        if isinstance(keep, bool) and keep != step.get('keep_tools', False):
-            step['keep_tools'] = keep
-            changed = True
-
-    elif op == 'mirror':
-        comb = _get(feat, 'isCombine')
-        if isinstance(comb, bool) and comb != step.get('combine', True):
-            step['combine'] = comb
-            changed = True
-
-    return changed
-
-
-# ---------------------------------------------------------------- extracting new manual timeline features
+# ---------------------------------------------------------------- shared feature-agnostic sync helpers
 
 def _slug_id(raw_name: str, default_prefix: str, taken: set) -> str:
     s = re.sub(r'[^A-Za-z0-9_]+', '_', str(raw_name or '').strip()).strip('_').lower()
@@ -1090,7 +926,7 @@ def _infer_axis(axis_obj: Any, default: str = 'z') -> str:
 
 
 def _infer_edge_selector(feat: Any) -> str:
-    """Infer a VibeShaper edge selector ('vertical', 'top', 'bottom', 'circular', 'all') from a Fillet/Chamfer."""
+    """Infer a VibeShaper edge selector ('vertical', 'top', 'bottom', 'circular', 'all') from an edge feature."""
     edges = []
     for es in _items(_get(feat, 'edgeSets')):
         edges.extend(_items(_get(es, 'edges')))
@@ -1140,31 +976,28 @@ def _infer_edge_selector(feat: Any) -> str:
     return 'all'
 
 
-def _infer_shell_remove_faces(feat: Any) -> str:
-    """Infer 'top', 'bottom', or 'none' from a ShellFeature's inputEntities."""
-    ents = _items(_get(feat, 'inputEntities'))
-    if not ents:
-        return 'top'
+def _infer_face_normal_selector(faces: List[Any], default: str = 'all') -> str:
+    """Infer 'top' or 'bottom' from face Z-normals, or `default`."""
+    if not faces:
+        return default
     normals_z = []
-    for e in ents:
-        if _kind_name(e) == 'BRepBody':
-            return 'none'
+    for f in faces:
         try:
-            ok, n = e.evaluator.getNormalAtPoint(e.pointOnFace)
+            ok, n = f.evaluator.getNormalAtPoint(f.pointOnFace)
             if ok:
                 normals_z.append(n.z)
                 continue
         except Exception:
             pass
-        norm = _get(_get(e, 'geometry'), 'normal')
+        norm = _get(_get(f, 'geometry'), 'normal')
         if norm is not None and hasattr(norm, 'z'):
             normals_z.append(norm.z)
-    if normals_z:
+    if normals_z and len(normals_z) == len(faces):
         if all(nz > 0.8 for nz in normals_z):
             return 'top'
         if all(nz < -0.8 for nz in normals_z):
             return 'bottom'
-    return 'top'
+    return default
 
 
 def _sketch_from_profiles(feat: Any) -> Optional[Any]:
@@ -1204,329 +1037,15 @@ def _extract_sketch_step(
     sid = _slug_id(_get(sk, 'name') or 'sketch', 'sketch', taken_sketches)
     if tok:
         sketch_ids_by_tok[tok] = sid
-    step: Dict[str, Any] = {'op': 'sketch', 'id': sid, 'plane': plane}
+    sk_feat = _features.get_feature_by_fusion_kind('Sketch')
+    step: Dict[str, Any] = {'op': sk_feat.op if sk_feat is not None else 'sketch', 'id': sid, 'plane': plane}
     if offset is not None:
         step['offset'] = offset
     step['entities'] = ents
     return step
 
 
-def _extract_new_steps_for_entity(
-    e: Any,
-    design: Any,
-    taken_sketches: set,
-    taken_features: set,
-    sketch_ids_by_tok: Dict[str, str],
-    feat_ids_by_tok: Dict[str, str],
-    unmap,
-) -> List[Dict[str, Any]]:
-    """Convert a newly added Fusion timeline entity into 1 (or 2, if auto-extracting a sketch) DSL steps."""
-    kind = _kind_name(e)
-    tok = _token(e)
-    out: List[Dict[str, Any]] = []
-    mparams = _feature_model_params(design, e)
-
-    def ensure_sketch_id(sk: Any) -> Optional[str]:
-        if sk is None:
-            return None
-        stok = _token(sk)
-        if stok and stok in sketch_ids_by_tok:
-            return sketch_ids_by_tok[stok]
-        sname = str(_get(sk, 'name') or '')
-        if sname in taken_sketches:
-            if stok:
-                sketch_ids_by_tok[stok] = sname
-            return sname
-        sk_step = _extract_sketch_step(sk, design, taken_sketches, sketch_ids_by_tok, unmap)
-        if sk_step is not None:
-            out.append(sk_step)
-            return sk_step['id']
-        return None
-
-    if kind == 'Sketch':
-        sk_step = _extract_sketch_step(e, design, taken_sketches, sketch_ids_by_tok, unmap)
-        if sk_step is not None:
-            out.append(sk_step)
-        return out
-
-    if kind == 'Extrude':
-        sk = _sketch_from_profiles(e)
-        sid = ensure_sketch_id(sk)
-        if not sid:
-            return []
-        expr = _first_param_expr(
-            e, mparams,
-            (('extentOne', 'distance'), ('extentDefinition', 'distance'), ('distance',)),
-            role='AlongDistance', unit='mm',
-        ) or _first_param_expr(e, mparams, ()) or '10 mm'
-        dist_expr = _clean_expr(unmap(expr), 'mm')
-        # Check if extent direction is negative
-        ext1 = _get(e, 'extentOne')
-        if _get(ext1, 'direction') == 1 and not str(dist_expr).startswith('-'):
-            dist_expr = f'-({dist_expr})' if ' ' in str(dist_expr) and not re.fullmatch(r'\d+(?:\.\d+)?\s*mm', str(dist_expr)) else f'-{dist_expr}'
-        raw_op = _get(e, 'operation')
-        mode = OPERATION_MODES.get(raw_op, 'new_body') if isinstance(raw_op, int) else 'new_body'
-        fid = _slug_id(_get(e, 'name') or f'{sid}_ext', 'extrude', taken_features)
-        if tok:
-            feat_ids_by_tok[tok] = fid
-        out.append({'op': 'extrude', 'id': fid, 'sketch': sid, 'distance': dist_expr, 'mode': mode})
-        return out
-
-    if kind == 'Revolve':
-        sk = _sketch_from_profiles(e)
-        sid = ensure_sketch_id(sk)
-        if not sid:
-            return []
-        axis = _infer_axis(_get(e, 'axis'), 'z')
-        expr = _first_param_expr(
-            e, mparams,
-            (('extentDefinition', 'angle'), ('angle',)),
-            role='angle', unit='deg',
-        ) or _first_param_expr(e, mparams, ()) or '360 deg'
-        raw_op = _get(e, 'operation')
-        mode = OPERATION_MODES.get(raw_op, 'new_body') if isinstance(raw_op, int) else 'new_body'
-        fid = _slug_id(_get(e, 'name') or f'{sid}_rev', 'revolve', taken_features)
-        if tok:
-            feat_ids_by_tok[tok] = fid
-        out.append({
-            'op': 'revolve', 'id': fid, 'sketch': sid, 'axis': axis,
-            'angle': _clean_expr(unmap(expr), 'deg'), 'mode': mode,
-        })
-        return out
-
-    if kind == 'Fillet':
-        edge_sets = _items(_get(e, 'edgeSets'))
-        es0 = edge_sets[0] if edge_sets else None
-        expr = (_get(_get(es0, 'radius'), 'expression') if es0 is not None else None) or _first_param_expr(
-            e, mparams, (('radius',),), unit='mm',
-        ) or _first_param_expr(e, mparams, ())
-        if not expr:
-            return []
-        fid = _slug_id(_get(e, 'name') or 'fillet', 'fillet', taken_features)
-        if tok:
-            feat_ids_by_tok[tok] = fid
-        out.append({
-            'op': 'fillet',
-            'radius': _clean_expr(unmap(expr), 'mm'),
-            'edges': _infer_edge_selector(e),
-        })
-        return out
-
-    if kind == 'Chamfer':
-        edge_sets = _items(_get(e, 'edgeSets'))
-        es0 = edge_sets[0] if edge_sets else None
-        expr = (_get(_get(es0, 'distance'), 'expression') if es0 is not None else None) or _first_param_expr(
-            e, mparams, (('distance',),), unit='mm',
-        ) or _first_param_expr(e, mparams, ())
-        if not expr:
-            return []
-        fid = _slug_id(_get(e, 'name') or 'chamfer', 'chamfer', taken_features)
-        if tok:
-            feat_ids_by_tok[tok] = fid
-        out.append({
-            'op': 'chamfer',
-            'distance': _clean_expr(unmap(expr), 'mm'),
-            'edges': _infer_edge_selector(e),
-        })
-        return out
-
-    if kind == 'Shell':
-        expr = _first_param_expr(
-            e, mparams, (('insideThickness',), ('thickness',)), unit='mm',
-        ) or _first_param_expr(e, mparams, ())
-        if not expr:
-            return []
-        fid = _slug_id(_get(e, 'name') or 'shell', 'shell', taken_features)
-        if tok:
-            feat_ids_by_tok[tok] = fid
-        out.append({
-            'op': 'shell',
-            'thickness': _clean_expr(unmap(expr), 'mm'),
-            'remove_faces': _infer_shell_remove_faces(e),
-        })
-        return out
-
-    if kind == 'OffsetFaces':
-        expr = _first_param_expr(
-            e, mparams, (('distance',),), unit='mm',
-        ) or _first_param_expr(e, mparams, ())
-        if not expr:
-            return []
-        fid = _slug_id(_get(e, 'name') or 'offset_face', 'offset_face', taken_features)
-        if tok:
-            feat_ids_by_tok[tok] = fid
-        faces_sel: Any = 'all'
-        live_faces = _items(_get(e, 'faces'))
-        normals_z = []
-        for f in live_faces:
-            try:
-                ok, n = f.evaluator.getNormalAtPoint(f.pointOnFace)
-                if ok:
-                    normals_z.append(n.z)
-                    continue
-            except Exception:
-                pass
-            norm = _get(_get(f, 'geometry'), 'normal')
-            if norm is not None and hasattr(norm, 'z'):
-                normals_z.append(norm.z)
-        if normals_z and len(normals_z) == len(live_faces):
-            if all(nz > 0.8 for nz in normals_z):
-                faces_sel = 'top'
-            elif all(nz < -0.8 for nz in normals_z):
-                faces_sel = 'bottom'
-        out.append({
-            'op': 'offset_face',
-            'faces': faces_sel,
-            'distance': _clean_expr(unmap(expr), 'mm'),
-        })
-        return out
-
-    if kind == 'CircularPattern':
-        q_expr = _first_param_expr(e, mparams, (('quantity',),), role='count', unit='') or '4'
-        a_expr = _first_param_expr(e, mparams, (('totalAngle',),), role='angle', unit='deg') or '360 deg'
-        axis = _infer_axis(_get(e, 'axis'), 'z')
-        step_cp: Dict[str, Any] = {
-            'op': 'circular_pattern',
-            'axis': axis,
-            'quantity': _clean_expr(unmap(q_expr), ''),
-            'angle': _clean_expr(unmap(a_expr), 'deg'),
-        }
-        in_ents = _items(_get(e, 'inputEntities'))
-        if in_ents:
-            t_tok = _token(in_ents[0])
-            if t_tok and t_tok in feat_ids_by_tok:
-                step_cp['feature'] = feat_ids_by_tok[t_tok]
-        fid = _slug_id(_get(e, 'name') or 'circ_pattern', 'circ_pattern', taken_features)
-        if tok:
-            feat_ids_by_tok[tok] = fid
-        out.append(step_cp)
-        return out
-
-    if kind == 'RectangularPattern':
-        q1 = _first_param_expr(e, mparams, (('quantityOne',), ('quantity',)), unit='') or '2'
-        d1 = _first_param_expr(e, mparams, (('distanceOne',), ('distance',)), unit='mm') or '10 mm'
-        dir1 = _infer_axis(_get(e, 'directionOneEntity') or _get(e, 'direction'), 'x')
-        step_lp: Dict[str, Any] = {
-            'op': 'linear_pattern',
-            'direction': dir1,
-            'distance': _clean_expr(unmap(d1), 'mm'),
-            'quantity': _clean_expr(unmap(q1), ''),
-        }
-        in_ents = _items(_get(e, 'inputEntities'))
-        if in_ents:
-            t_tok = _token(in_ents[0])
-            if t_tok and t_tok in feat_ids_by_tok:
-                step_lp['feature'] = feat_ids_by_tok[t_tok]
-        fid = _slug_id(_get(e, 'name') or 'lin_pattern', 'lin_pattern', taken_features)
-        if tok:
-            feat_ids_by_tok[tok] = fid
-        out.append(step_lp)
-        return out
-
-    if kind == 'Mirror':
-        plane = 'xz'
-        mp = _get(e, 'mirrorPlane')
-        mp_name = str(_get(mp, 'name') or '').strip().lower()
-        if mp_name in ('xy', 'xz', 'yz'):
-            plane = mp_name
-        step_m: Dict[str, Any] = {'op': 'mirror', 'plane': plane}
-        in_ents = _items(_get(e, 'inputEntities'))
-        if in_ents:
-            t_tok = _token(in_ents[0])
-            if t_tok and t_tok in feat_ids_by_tok:
-                step_m['feature'] = feat_ids_by_tok[t_tok]
-        comb = _get(e, 'isCombine')
-        if isinstance(comb, bool):
-            step_m['combine'] = comb
-        fid = _slug_id(_get(e, 'name') or 'mirror', 'mirror', taken_features)
-        if tok:
-            feat_ids_by_tok[tok] = fid
-        out.append(step_m)
-        return out
-
-    if kind == 'Thread':
-        ti = _get(e, 'threadInfo')
-        desig = _get(ti, 'threadDesignation')
-        is_int = _get(ti, 'isInternal', True)
-        step_th: Dict[str, Any] = {
-            'op': 'thread',
-            'target': 'internal' if is_int else 'external',
-            'modeled': bool(_get(e, 'isModeled', True)),
-        }
-        if isinstance(desig, str) and desig.strip():
-            step_th['designation'] = desig.strip()
-        fid = _slug_id(_get(e, 'name') or 'thread', 'thread', taken_features)
-        if tok:
-            feat_ids_by_tok[tok] = fid
-        out.append(step_th)
-        return out
-
-    if kind == 'Sweep':
-        prof_sk = _sketch_from_profiles(e)
-        prof_sid = ensure_sketch_id(prof_sk)
-        path_sk = None
-        path_obj = _get(e, 'path')
-        for pe in _items(path_obj):
-            crv = _get(pe, 'curve') or _get(pe, 'entity') or pe
-            path_sk = _get(crv, 'parentSketch')
-            if path_sk is not None:
-                break
-        path_sid = ensure_sketch_id(path_sk)
-        if not prof_sid or not path_sid:
-            return []
-        raw_op = _get(e, 'operation')
-        mode = OPERATION_MODES.get(raw_op, 'new_body') if isinstance(raw_op, int) else 'new_body'
-        fid = _slug_id(_get(e, 'name') or 'sweep', 'sweep', taken_features)
-        if tok:
-            feat_ids_by_tok[tok] = fid
-        out.append({'op': 'sweep', 'id': fid, 'sketch': prof_sid, 'path': path_sid, 'mode': mode})
-        return out
-
-    if kind == 'Loft':
-        sec_ids = []
-        for sec in _items(_get(e, 'loftSections')):
-            ent = _get(sec, 'entity')
-            sk = _get(ent, 'parentSketch')
-            if sk is None:
-                for p in _items(ent):
-                    sk = _get(p, 'parentSketch')
-                    if sk is not None:
-                        break
-            sid = ensure_sketch_id(sk)
-            if sid and sid not in sec_ids:
-                sec_ids.append(sid)
-        if len(sec_ids) < 2:
-            return []
-        raw_op = _get(e, 'operation')
-        mode = OPERATION_MODES.get(raw_op, 'new_body') if isinstance(raw_op, int) else 'new_body'
-        fid = _slug_id(_get(e, 'name') or 'loft', 'loft', taken_features)
-        if tok:
-            feat_ids_by_tok[tok] = fid
-        out.append({'op': 'loft', 'id': fid, 'sketches': sec_ids, 'mode': mode})
-        return out
-
-    return []
-
-
 # ---------------------------------------------------------------- matching & syncing a timeline unit
-
-_STEP_OP_TO_KIND = {
-    'sketch': 'Sketch',
-    'extrude': 'Extrude',
-    'revolve': 'Revolve',
-    'fillet': 'Fillet',
-    'chamfer': 'Chamfer',
-    'shell': 'Shell',
-    'offset_face': 'OffsetFaces',
-    'circular_pattern': 'CircularPattern',
-    'linear_pattern': 'RectangularPattern',
-    'loft': 'Loft',
-    'sweep': 'Sweep',
-    'mirror': 'Mirror',
-    'thread': 'Thread',
-    'combine': 'Combine',
-}
-
 
 def _expanded_primitive_ops(step: Dict[str, Any], params: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Return the primitive timeline steps produced by a single DSL step (expanding shape macros)."""
@@ -1550,7 +1069,7 @@ def _sync_unit_timeline(
     params: Dict[str, Any],
     unmap,
 ) -> Tuple[int, int, List[str]]:
-    """Sync one timeline list (`d['timeline']` or `c['timeline']`).
+    """Sync one timeline list (`d['timeline']` or `c['timeline']`) by delegating to feature plugins.
 
     Returns `(edited_steps_count, added_steps_count, newly_synced_entity_tokens)`.
     """
@@ -1559,12 +1078,19 @@ def _sync_unit_timeline(
     new_tokens: List[str] = []
 
     comp_sketches = {str(_get(s, 'name') or ''): s for s in _items(_get(unit_comp, 'sketches')) if _get(s, 'name')}
-    taken_sketches = {s.get('id') for s in steps_list if isinstance(s, dict) and s.get('op') == 'sketch' and s.get('id')}
-    taken_features = {
-        s.get('id') or (s.get('sketch') if s.get('op') in ('extrude', 'revolve') else None)
-        for s in steps_list if isinstance(s, dict)
-    }
-    taken_features.discard(None)
+    taken_sketches = set()
+    taken_features = set()
+    for s in steps_list:
+        if not isinstance(s, dict):
+            continue
+        f_plug = _features.get_feature(s.get('op', ''))
+        if f_plug is not None and f_plug.is_sketch:
+            if s.get('id'):
+                taken_sketches.add(s['id'])
+        else:
+            fid = f_plug.default_step_id(s) if f_plug is not None else s.get('id')
+            if fid:
+                taken_features.add(fid)
 
     sketch_ids_by_tok: Dict[str, str] = {}
     feat_ids_by_tok: Dict[str, str] = {}
@@ -1578,22 +1104,25 @@ def _sync_unit_timeline(
             continue
         e = _get(it, 'entity')
         if e is not None:
+            kname = _kind_name(e)
+            if kname == 'Sketch' and str(_get(e, 'name') or '').startswith('_vibe_joints'):
+                continue
             tok = _token(e)
             if tok and tok in seen_ent_toks:
                 continue
             if tok:
                 seen_ent_toks.add(tok)
-            entities_in_order.append((it, e, _kind_name(e)))
+            entities_in_order.append((it, e, kname))
 
     cursor = 0
+    ev = _bom.Evaluator(params)
 
-    def match_next_entity(expected_kind: str, step_id: Optional[str] = None) -> Optional[Any]:
+    def match_next_entity(expected_kind: str, step_id: Optional[str] = None, is_sketch: bool = False) -> Optional[Any]:
         nonlocal cursor
-        # For a Sketch with an id, check direct name match first
-        if expected_kind == 'Sketch' and step_id:
+        if is_sketch and step_id:
             for idx in range(cursor, len(entities_in_order)):
                 _it, e, k = entities_in_order[idx]
-                if k == 'Sketch' and str(_get(e, 'name') or '') == step_id:
+                if k == expected_kind and str(_get(e, 'name') or '') == step_id:
                     tok = _token(e)
                     if tok:
                         matched_tokens.add(tok)
@@ -1607,7 +1136,6 @@ def _sync_unit_timeline(
                     matched_tokens.add(tok)
                     sketch_ids_by_tok[tok] = step_id
                 return e
-        # Scan forward from cursor for the next entity of expected_kind
         for idx in range(cursor, len(entities_in_order)):
             _it, e, k = entities_in_order[idx]
             tok = _token(e)
@@ -1620,69 +1148,134 @@ def _sync_unit_timeline(
                 return e
         return None
 
-    # 1. Sync existing steps in `steps_list`
+    def make_sync_ctx(entity: Any) -> _features.SyncContext:
+        mparams = _feature_model_params(design, entity)
+
+        def first_param(feat_obj, paths, role=None, unit=None):
+            mp = mparams if feat_obj is entity else _feature_model_params(design, feat_obj)
+            return _first_param_expr(feat_obj, mp, paths, role=role, unit=unit)
+
+        def sync_mode(step_d, feat_obj, default_mode='new_body'):
+            raw_op = _get(feat_obj, 'operation')
+            if isinstance(raw_op, int) and raw_op in OPERATION_MODES:
+                live_mode = OPERATION_MODES[raw_op]
+                if live_mode != step_d.get('mode', default_mode):
+                    step_d['mode'] = live_mode
+                    return True
+            return False
+
+        def read_mode(feat_obj, default_mode='new_body'):
+            raw_op = _get(feat_obj, 'operation')
+            return OPERATION_MODES.get(raw_op, default_mode) if isinstance(raw_op, int) else default_mode
+
+        def ensure_sketch_id(sk, out_steps):
+            if sk is None:
+                return None
+            stok = _token(sk)
+            if stok and stok in sketch_ids_by_tok:
+                return sketch_ids_by_tok[stok]
+            sname = str(_get(sk, 'name') or '')
+            if sname in taken_sketches:
+                if stok:
+                    sketch_ids_by_tok[stok] = sname
+                return sname
+            sk_step = _extract_sketch_step(sk, design, taken_sketches, sketch_ids_by_tok, unmap)
+            if sk_step is not None:
+                out_steps.append(sk_step)
+                return sk_step['id']
+            return None
+
+        def slug_id(raw, prefix, is_sk=False):
+            return _slug_id(raw, prefix, taken_sketches if is_sk else taken_features)
+
+        def register_id(ent_obj, fid, is_sk=False):
+            t = _token(ent_obj)
+            if t and fid:
+                (sketch_ids_by_tok if is_sk else feat_ids_by_tok)[t] = fid
+
+        def lookup_feature_id(ent_obj):
+            t = _token(ent_obj)
+            return feat_ids_by_tok.get(t) if t else None
+
+        def consume_next_if(expected_kind):
+            if cursor < len(entities_in_order) and entities_in_order[cursor][2] == expected_kind:
+                return match_next_entity(expected_kind)
+            return None
+
+        return _features.SyncContext(
+            design=design,
+            params=params,
+            ev=ev,
+            unmap=unmap,
+            mparams=mparams,
+            get=_get,
+            items=_items,
+            token=_token,
+            kind_name=_kind_name,
+            first_param_expr=first_param,
+            clean_expr=_clean_expr,
+            same_expr=lambda old_v, live_e, u='mm': _same_expr_or_val(old_v, live_e, ev, u),
+            sync_mode=sync_mode,
+            read_mode=read_mode,
+            infer_axis=_infer_axis,
+            infer_edge_selector=_infer_edge_selector,
+            infer_face_normal_selector=_infer_face_normal_selector,
+            sketch_from_profiles=_sketch_from_profiles,
+            ensure_sketch_id=ensure_sketch_id,
+            slug_id=slug_id,
+            register_id=register_id,
+            lookup_feature_id=lookup_feature_id,
+            consume_next_if=consume_next_if,
+            sync_sketch=lambda st, sk: _sync_sketch_step(st, sk, design, params, unmap),
+            extract_sketch=lambda sk: _extract_sketch_step(sk, design, taken_sketches, sketch_ids_by_tok, unmap),
+        )
+
+    # 1. Sync existing steps in `steps_list` via feature plugins
     for step in steps_list:
         if not isinstance(step, dict):
             continue
         op = step.get('op', '')
         if _shapes.get_shape(op) is not None:
-            # Consume the primitive timeline entities created by this shape macro
             for prim in _expanded_primitive_ops(step, params):
-                p_op = prim.get('op', '')
-                p_kind = _STEP_OP_TO_KIND.get(p_op)
-                if p_kind:
-                    match_next_entity(p_kind, prim.get('id'))
+                pf = _features.get_feature(prim.get('op', ''))
+                if pf is None:
+                    continue
+                kinds = pf.sync_consume_kinds or ((pf.fusion_kind,) if pf.fusion_kind else ())
+                for ki, k_name in enumerate(kinds):
+                    match_next_entity(k_name, prim.get('id') if ki == len(kinds) - 1 else None, is_sketch=pf.is_sketch)
             continue
 
-        if op == 'coil':
-            # Coil creates 2 helper sketches + 1 SweepFeature
-            match_next_entity('Sketch')
-            match_next_entity('Sketch')
-            e = match_next_entity('Sweep')
-            if e is not None and _token(e) and step.get('id'):
-                feat_ids_by_tok[_token(e)] = step['id']
+        f_plug = _features.get_feature(op)
+        if f_plug is None:
             continue
 
-        expected_kind = _STEP_OP_TO_KIND.get(op)
+        if f_plug.sync_consume_kinds:
+            last_e = None
+            for k_name in f_plug.sync_consume_kinds:
+                last_e = match_next_entity(k_name)
+            if last_e is not None:
+                fid = f_plug.default_step_id(step)
+                if _token(last_e) and fid:
+                    feat_ids_by_tok[_token(last_e)] = fid
+                if f_plug.sync_step(step, last_e, make_sync_ctx(last_e)):
+                    edited_count += 1
+            continue
+
+        expected_kind = f_plug.fusion_kind
         if not expected_kind:
             continue
 
-        e = match_next_entity(expected_kind, step.get('id'))
+        e = match_next_entity(expected_kind, step.get('id'), is_sketch=f_plug.is_sketch)
         if e is None:
             continue
 
         tok = _token(e)
-        fid = step.get('id') or (step.get('sketch') if op in ('extrude', 'revolve') else None)
+        fid = f_plug.default_step_id(step)
         if tok and fid:
-            if op == 'sketch':
-                sketch_ids_by_tok[tok] = fid
-            else:
-                feat_ids_by_tok[tok] = fid
+            (sketch_ids_by_tok if f_plug.is_sketch else feat_ids_by_tok)[tok] = fid
 
-        if op == 'sketch':
-            if _sync_sketch_step(step, e, design, params, unmap):
-                edited_count += 1
-        else:
-            step_edited = _sync_feature_step(step, e, design, params, unmap)
-            if op == 'thread' and ('clearance' in step or 'tolerance' in step):
-                clr_key = 'clearance' if 'clearance' in step else 'tolerance'
-                if cursor < len(entities_in_order) and entities_in_order[cursor][2] == 'OffsetFaces':
-                    off_e = match_next_entity('OffsetFaces')
-                    if off_e is not None:
-                        off_expr = _first_param_expr(
-                            off_e, _feature_model_params(design, off_e), (('distance',),), unit='mm'
-                        )
-                        if off_expr:
-                            u_off = unmap(off_expr).strip()
-                            if u_off.startswith('-(') and u_off.endswith(')'):
-                                u_off = u_off[2:-1].strip()
-                            elif u_off.startswith('-'):
-                                u_off = u_off[1:].strip()
-                            if not _same_expr_or_val(step.get(clr_key), u_off, _bom.Evaluator(params), 'mm'):
-                                step[clr_key] = _clean_expr(u_off, 'mm')
-                                step_edited = True
-            if step_edited:
-                edited_count += 1
+        if f_plug.sync_step(step, e, make_sync_ctx(e)):
+            edited_count += 1
 
     # 2. Extract any new manual timeline items added in or after the group for this component
     candidate_items = [it for it, _e, _k in entities_in_order[cursor:]]
@@ -1699,9 +1292,10 @@ def _sync_unit_timeline(
             continue
         if tok:
             seen_item_tokens.add(tok)
-        new_steps = _extract_new_steps_for_entity(
-            e, design, taken_sketches, taken_features, sketch_ids_by_tok, feat_ids_by_tok, unmap
-        )
+        f_plug = _features.get_feature_by_fusion_kind(_kind_name(e))
+        if f_plug is None:
+            continue
+        new_steps = f_plug.extract_step(e, make_sync_ctx(e))
         if new_steps:
             steps_list.extend(new_steps)
             added_count += len(new_steps)
@@ -1711,25 +1305,79 @@ def _sync_unit_timeline(
     return edited_count, added_count, new_tokens
 
 
+def _read_comp_finish(comp: Any) -> Tuple[Optional[str], Optional[str]]:
+    """Read `(material_name, override_color_hex)` from a Fusion Component and its bodies."""
+    if comp is None:
+        return None, None
+    mat_obj = _get(comp, 'material')
+    bodies = _items(_get(comp, 'bRepBodies'))
+    if mat_obj is None and bodies:
+        mat_obj = _get(bodies[0], 'material')
+    mat_name = str(_get(mat_obj, 'name') or '').strip() or None
+
+    col_str = None
+    for b in bodies:
+        ap = _get(b, 'appearance')
+        src_type = _get(b, 'appearanceSourceType')
+        # OverrideAppearanceSource == 2 in Fusion 360; also accept VibeShaper-named appearances in mocks
+        ap_name = str(_get(ap, 'name') or '')
+        if ap is not None and (src_type == 2 or ap_name.startswith('VibeShaper ')):
+            col_str = _materials.format_appearance_color(ap)
+            if col_str:
+                break
+    return mat_name, col_str
+
+
+def _sync_finish(target: Dict[str, Any], comp: Any) -> bool:
+    """Sync live material/color changes from `comp` into `target` (top-level design or component spec)."""
+    live_mat, live_col = _read_comp_finish(comp)
+    changed = False
+    if live_mat and live_mat.lower() != 'steel':
+        old_mat = target.get('material')
+        if not old_mat:
+            target['material'] = live_mat
+            changed = True
+        elif old_mat.strip().lower() != live_mat.lower():
+            # Don't overwrite a user's alias (e.g. "PETG" -> "PET Plastic" or "Aluminum" -> "Aluminum 6061")
+            aliases = _materials.MATERIAL_ALIASES.get(_materials._norm(old_mat), ())
+            if live_mat.lower() not in {a.lower() for a in aliases}:
+                target['material'] = live_mat
+                changed = True
+    if live_col:
+        old_col = target.get('color')
+        if old_col is None:
+            target['color'] = live_col
+            changed = True
+        else:
+            p_old = _materials.parse_color(old_col)
+            p_live = _materials.parse_color(live_col)
+            if p_old is None or p_live is None or p_old[:4] != p_live[:4]:
+                if str(old_col).strip().lower() != live_col.lower():
+                    target['color'] = live_col
+                    changed = True
+    return changed
+
+
 def _sync_instances(
     design: Any,
     d: Dict[str, Any],
     occ_tokens: List[str],
     target_comp: Any,
+    params: Optional[Dict[str, Any]] = None,
 ) -> int:
-    """Sync moved component occurrence positions back into `d['instances']`."""
+    """Sync moved/grounded component occurrence state back into `d['instances']`."""
     insts = d.get('instances')
     comps = d.get('components')
     if not isinstance(insts, list) or not insts or not isinstance(comps, list):
         return 0
-    ev = _bom.Evaluator(d.get('parameters') or {})
+    ev = _bom.Evaluator(params if params is not None else (d.get('parameters') or {}))
 
     # Reconstruct the order in which _add_occurrences created occurrences
-    ordered_insts: List[Dict[str, Any]] = []
+    ordered_insts: List[Optional[Dict[str, Any]]] = []
     for c in comps:
         cid = c.get('id')
         c_insts = [x for x in insts if x.get('component') == cid]
-        ordered_insts.extend(c_insts)
+        ordered_insts.extend(c_insts if c_insts else [None])
 
     live_occs = []
     for tok in occ_tokens or ():
@@ -1741,27 +1389,237 @@ def _sync_instances(
 
     moved = 0
     for idx, inst in enumerate(ordered_insts):
-        if idx >= len(live_occs):
+        if inst is None or idx >= len(live_occs):
             break
         occ = live_occs[idx]
+        changed_this = False
         tr = _get(occ, 'transform2') or _get(occ, 'transform')
         trans = _get(tr, 'translation') if tr is not None else None
-        if trans is None or not hasattr(trans, 'x'):
-            continue
-        live_pos = [_fmt_num(trans.x * CM), _fmt_num(trans.y * CM), _fmt_num(trans.z * CM)]
-        old_pos = list(inst.get('position', [0, 0, 0]))
-        while len(old_pos) < 3:
-            old_pos.append(0)
-        pos_changed = False
-        for k in range(3):
-            old_v = _eval_num(old_pos[k], ev)
-            if old_v is None or abs(old_v - float(live_pos[k])) > TOL_MM:
-                old_pos[k] = _fmt_mm(live_pos[k]) if live_pos[k] != 0 else 0
-                pos_changed = True
-        if pos_changed:
-            inst['position'] = old_pos
+        if trans is not None and hasattr(trans, 'x'):
+            live_pos = [_fmt_num(trans.x * CM), _fmt_num(trans.y * CM), _fmt_num(trans.z * CM)]
+            old_pos = list(inst.get('position', [0, 0, 0]))
+            while len(old_pos) < 3:
+                old_pos.append(0)
+            pos_changed = False
+            for k in range(3):
+                old_v = _eval_num(old_pos[k], ev)
+                if old_v is None or abs(old_v - float(live_pos[k])) > TOL_MM:
+                    old_pos[k] = _fmt_mm(live_pos[k]) if live_pos[k] != 0 else 0
+                    pos_changed = True
+            if pos_changed:
+                inst['position'] = old_pos
+                changed_this = True
+        live_grounded = _get(occ, 'isGrounded', None)
+        if isinstance(live_grounded, bool) and live_grounded != bool(inst.get('grounded', False)):
+            if live_grounded:
+                inst['grounded'] = True
+            else:
+                inst.pop('grounded', None)
+            changed_this = True
+        if changed_this:
             moved += 1
     return moved
+
+
+def _fmt_deg(val_rad: float) -> str:
+    return f'{_fmt_num(math.degrees(float(val_rad)))} deg'
+
+
+def _joint_dir_to_axis(motion: Any, dir_prop: str, custom_prop: Optional[str] = None, default: str = 'z') -> str:
+    dval = _get(motion, dir_prop)
+    if dval == 0:
+        return 'x'
+    if dval == 1:
+        return 'y'
+    if dval == 2:
+        return 'z'
+    if custom_prop:
+        ent = _get(motion, custom_prop)
+        ename = str(_get(ent, 'name') or '').strip().lower()
+        if ename.startswith('x'):
+            return 'x'
+        if ename.startswith('y'):
+            return 'y'
+        if ename.startswith('z'):
+            return 'z'
+    return default
+
+
+def _read_joint_limits(limits_obj: Any, unit: str) -> Optional[Dict[str, Any]]:
+    if limits_obj is None:
+        return None
+    out: Dict[str, Any] = {}
+    fmt = _fmt_deg if unit == 'deg' else (lambda v: _fmt_mm(float(v) * CM))
+    if _get(limits_obj, 'isMinimumValueEnabled', False):
+        v = _get(limits_obj, 'minimumValue')
+        if v is not None:
+            out['min'] = fmt(v)
+    if _get(limits_obj, 'isMaximumValueEnabled', False):
+        v = _get(limits_obj, 'maximumValue')
+        if v is not None:
+            out['max'] = fmt(v)
+    if _get(limits_obj, 'isRestValueEnabled', False):
+        v = _get(limits_obj, 'restValue')
+        if v is not None:
+            out['rest'] = fmt(v)
+    return out or None
+
+
+def _same_joint_val(old_val: Any, live_str: str, ev: _bom.Evaluator, unit: str) -> bool:
+    """True when `old_val` (possibly a symbolic parameter expression like 'slider_stroke') matches `live_str`."""
+    if _same_expr_or_val(old_val, live_str, ev, unit):
+        return True
+    try:
+        old_s = str(old_val).strip()
+        if unit == 'deg' and re.fullmatch(r'-?\d+(?:\.\d+)?', old_s):
+            old_s = f'{old_s} deg'
+        v_old = ev(old_s)
+        v_live = ev(live_str)
+        tol = 1e-4 if unit == 'deg' else TOL_MM
+        return abs(v_old - v_live) <= tol
+    except Exception:
+        return False
+
+
+def _sync_joint_limit_field(j_spec: Dict[str, Any], key: str, limits_obj: Any, unit: str, ev: _bom.Evaluator) -> bool:
+    live = _read_joint_limits(limits_obj, unit)
+    old = j_spec.get(key)
+    if live is None:
+        if old is not None:
+            j_spec.pop(key, None)
+            return True
+        return False
+    old_d = old if isinstance(old, dict) else {}
+    updated = dict(old_d)
+    changed = False
+    for sub in ('min', 'max', 'rest'):
+        if sub in live:
+            if sub not in old_d or not _same_joint_val(old_d[sub], str(live[sub]), ev, unit):
+                updated[sub] = live[sub]
+                changed = True
+        elif sub in old_d:
+            updated.pop(sub, None)
+            changed = True
+    if changed:
+        j_spec[key] = updated
+    return changed
+
+
+def _sync_joint_val_field(j_spec: Dict[str, Any], key: str, raw_val: Any, unit: str, ev: _bom.Evaluator) -> bool:
+    if raw_val is None:
+        return False
+    live_num = math.degrees(float(raw_val)) if unit == 'deg' else float(raw_val) * CM
+    live_str = _fmt_deg(raw_val) if unit == 'deg' else _fmt_mm(live_num)
+    if key not in j_spec:
+        if abs(live_num) > TOL_MM:
+            j_spec[key] = live_str
+            return True
+        return False
+    if not _same_joint_val(j_spec[key], live_str, ev, unit):
+        j_spec[key] = live_str
+        return True
+    return False
+
+
+def _make_joint_sync_ctx(ev: _bom.Evaluator, ref_for_occ, taken_ids: set) -> _joints.JointSyncContext:
+    return _joints.JointSyncContext(
+        get=_get,
+        items=_items,
+        ev=ev,
+        ref_for_occ=ref_for_occ,
+        dir_to_axis=_joint_dir_to_axis,
+        read_limits=_read_joint_limits,
+        sync_limit=lambda js, k, lo, u: _sync_joint_limit_field(js, k, lo, u, ev),
+        sync_val=lambda js, k, rv, u: _sync_joint_val_field(js, k, rv, u, ev),
+        fmt_mm=_fmt_mm,
+        fmt_deg=_fmt_deg,
+        fmt_num=_fmt_num,
+        slug_id=lambda raw, pref: _slug_id(raw, pref, taken_ids),
+        cm_scale=CM,
+        tol_mm=TOL_MM,
+    )
+
+
+def _sync_joints(parent_comp: Any, container: Dict[str, Any], params: Dict[str, Any]) -> int:
+    """Sync edited joint limits and values from `parent_comp` into `container['joints']` via joint plugins."""
+    joints_dsl = container.get('joints')
+    if not isinstance(joints_dsl, list) or not joints_dsl or parent_comp is None:
+        return 0
+    ev = _bom.Evaluator(params or {})
+    jctx = _make_joint_sync_ctx(ev, lambda o: None, set())
+    coll_cache: Dict[str, Tuple[List[Any], Dict[str, Any]]] = {}
+    edited = 0
+    for idx, j_spec in enumerate(joints_dsl):
+        if not isinstance(j_spec, dict):
+            continue
+        jp = _joints.get_joint(str(j_spec.get('type') or '').lower())
+        if jp is None:
+            continue
+        coll_name = jp.fusion_collection
+        if coll_name not in coll_cache:
+            lst = _items(_get(parent_comp, coll_name))
+            coll_cache[coll_name] = (lst, {str(_get(x, 'name') or ''): x for x in lst if _get(x, 'name')})
+        live_list, by_name = coll_cache[coll_name]
+        live = by_name.get(j_spec.get('name') or '') or by_name.get(j_spec.get('id') or '')
+        if live is None and idx < len(live_list):
+            live = live_list[idx]
+        if live is not None and jp.sync(j_spec, live, jctx):
+            edited += 1
+    return edited
+
+
+def _extract_as_built_joints(parent_comp: Any, occ_ref_by_key: Dict[str, str]) -> List[Dict[str, Any]]:
+    """Extract live joints from `parent_comp` into DSL `joints` dicts via registered joint plugins."""
+    if parent_comp is None or not occ_ref_by_key:
+        return []
+    joints_out: List[Dict[str, Any]] = []
+    taken_ids = set()
+
+    def _ref_for_occ(o: Any) -> Optional[str]:
+        if o is None:
+            return None
+        tok = _token(o)
+        if tok and tok in occ_ref_by_key:
+            return occ_ref_by_key[tok]
+        ctx = _get(o, 'assemblyContext')
+        nat = _get(o, 'nativeObject')
+        if ctx is not None and nat is not None:
+            parent_ref = _ref_for_occ(ctx)
+            child_ref = _ref_for_occ(nat)
+            if parent_ref and child_ref:
+                return f'{parent_ref}/{child_ref}'
+        name = str(_get(o, 'name') or '')
+        if name and f'name:{name}' in occ_ref_by_key:
+            return occ_ref_by_key[f'name:{name}']
+        return None
+
+    jctx = _make_joint_sync_ctx(_bom.Evaluator({}), _ref_for_occ, taken_ids)
+    collections = []
+    for jp in _joints.get_all_joints():
+        if jp.fusion_collection not in collections:
+            collections.append(jp.fusion_collection)
+
+    for coll_name in collections:
+        plugs = _joints.get_joints_for_collection(coll_name)
+        for live in _items(_get(parent_comp, coll_name)):
+            if _get(live, 'isSuppressed', False):
+                continue
+            motion = _get(live, 'jointMotion')
+            if motion is not None:
+                jp = _joints.get_joint_by_motion_kind(_kind_name(motion))
+                candidates = [jp] if jp is not None else []
+            else:
+                candidates = [p for p in plugs if p.fusion_motion_kind is None]
+            for jp in candidates:
+                entry = jp.extract(live, jctx)
+                if entry is not None:
+                    jname = str(_get(live, 'name') or '').strip()
+                    if jname:
+                        entry.setdefault('id', _slug_id(jname, f'{jp.type}_joint', taken_ids))
+                        entry.setdefault('name', jname)
+                    joints_out.append(entry)
+                    break
+    return joints_out
 
 
 def sync_version(
@@ -1897,48 +1755,71 @@ def sync_version(
         for t in ntoks:
             if t not in synced_tokens:
                 synced_tokens.append(t)
+        if not has_components and _sync_finish(d, target_comp):
+            edited_steps += 1
 
-    # 4. Sync assembly `components` and `instances`
+    # 4. Sync assembly `components`, `instances`, and `joints` (recursively for nested sub-assemblies)
     moved_instances = 0
     if has_components:
-        comps = d['components']
-        raw_titles = [c.get('name') or c['id'] for c in comps]
-        comp_titles = [f"{t} ({c['id']})" if raw_titles.count(t) > 1 else t for t, c in zip(raw_titles, comps)]
-        occs_all = _items(_get(target_comp, 'occurrences'))
+        def _sync_assembly(parent_comp: Any, container: Dict[str, Any], occ_tokens: List[str],
+                           pool_items: Optional[List[Any]] = None, is_top: bool = True):
+            nonlocal edited_steps, added_steps, moved_instances
+            comps = container.get('components') or []
+            raw_titles = [c.get('name') or c['id'] for c in comps]
+            comp_titles = [f"{t} ({c['id']})" if raw_titles.count(t) > 1 else t for t, c in zip(raw_titles, comps)]
+            occs_all = _items(_get(parent_comp, 'occurrences'))
 
-        for c_spec, title in zip(comps, comp_titles):
-            g_title = f'{group_name} / {title}'
-            unit_in_group = group_items_by_gname.get(g_title, [])
-            # Find the Fusion Component for this c_spec
-            comp_obj = None
-            for it in unit_in_group:
-                e = _get(it, 'entity')
-                if _kind_name(e) == 'Occurrence' and _get(e, 'component') is not None:
-                    comp_obj = e.component
-                    break
-                pc = _get(e, 'parentComponent')
-                if pc is not None:
-                    comp_obj = pc
-                    break
-            if comp_obj is None:
+            for c_spec, title in zip(comps, comp_titles):
+                if is_top:
+                    g_title = f'{group_name} / {title}'
+                    c_pool = group_items_by_gname.get(g_title, [])
+                else:
+                    c_pool = list(pool_items or [])
+
+                # Find the Fusion Component for this c_spec
+                comp_obj = None
                 want_name = c_spec.get('name') or c_spec['id']
                 for o in occs_all:
                     oc = _get(o, 'component')
                     if oc is not None and _get(oc, 'name') in (want_name, title):
                         comp_obj = oc
                         break
+                if comp_obj is None and is_top:
+                    for it in c_pool:
+                        e = _get(it, 'entity')
+                        if _kind_name(e) == 'Occurrence' and _get(e, 'component') is not None:
+                            comp_obj = e.component
+                            break
+                        pc = _get(e, 'parentComponent')
+                        if pc is not None:
+                            comp_obj = pc
+                            break
 
-            extra = items_for_component(loose_after_items, comp_obj, allow_unscoped=False) if comp_obj is not None else []
-            ed, ad, ntoks = _sync_unit_timeline(
-                c_spec['timeline'], unit_in_group, extra, comp_obj, design, d.get('parameters', {}), unmap
-            )
-            edited_steps += ed
-            added_steps += ad
-            for t in ntoks:
-                if t not in synced_tokens:
-                    synced_tokens.append(t)
+                c_tl = c_spec.get('timeline')
+                if isinstance(c_tl, list) and (c_tl or not c_spec.get('components')):
+                    unit_in_group = (
+                        items_for_component(c_pool, comp_obj, allow_unscoped=False)
+                        if comp_obj is not None and (not is_top or c_spec.get('components'))
+                        else c_pool
+                    )
+                    extra = items_for_component(loose_after_items, comp_obj, allow_unscoped=False) if comp_obj is not None else []
+                    ed, ad, ntoks = _sync_unit_timeline(
+                        c_tl, unit_in_group, extra, comp_obj, design, d.get('parameters', {}), unmap
+                    )
+                    edited_steps += ed
+                    added_steps += ad
+                    for t in ntoks:
+                        if t not in synced_tokens:
+                            synced_tokens.append(t)
+                if comp_obj is not None and _sync_finish(c_spec, comp_obj):
+                    edited_steps += 1
+                if isinstance(c_spec.get('components'), list) and c_spec['components'] and comp_obj is not None:
+                    _sync_assembly(comp_obj, c_spec, [], pool_items=c_pool, is_top=False)
 
-        moved_instances = _sync_instances(design, d, version.get('occurrences') or [], target_comp)
+            moved_instances += _sync_instances(design, container, occ_tokens, parent_comp, params=d.get('parameters', {}))
+            edited_steps += _sync_joints(parent_comp, container, d.get('parameters', {}))
+
+        _sync_assembly(target_comp, d, version.get('occurrences') or [], is_top=True)
 
     # 5. Pull any newly created user parameters referenced by the synced parameters, timeline, or instances
     added_params = _pull_referenced_user_parameters(design, d, param_map, other_set)
@@ -2083,19 +1964,24 @@ def import_design(
 
     top_steps, synced_tokens = extract_for_comp(target_comp, allow_unscoped=is_root)
 
-    # If importing the root component, also check any non-VibeShaper child occurrences with timeline steps
-    components_dsl: List[Dict[str, Any]] = []
-    instances_dsl: List[Dict[str, Any]] = []
+    # Recursively extract child occurrences, nested sub-assemblies, and as-built joints
     occ_tokens: List[str] = []
     skip_occs = set(other_occ_tokens or ())
 
-    if is_root:
+    def extract_assembly(parent_comp: Any, depth: int = 0) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, str]]:
+        if depth > _dsl.MAX_ASSEMBLY_DEPTH:
+            return [], [], [], {}
+        comps_out: List[Dict[str, Any]] = []
+        insts_out: List[Dict[str, Any]] = []
         taken_comp_ids = set()
         taken_inst_ids = set()
         comp_id_by_key: Dict[str, str] = {}
-        for o in _items(_get(root, 'occurrences')):
+        child_refs_by_ckey: Dict[str, Dict[str, str]] = {}
+        occ_ref_by_key: Dict[str, str] = {}
+
+        for o in _items(_get(parent_comp, 'occurrences')):
             otok = _token(o)
-            if otok and otok in skip_occs:
+            if depth == 0 and otok and otok in skip_occs:
                 continue
             oc = _get(o, 'component')
             if oc is None:
@@ -2103,15 +1989,25 @@ def import_design(
             ckey = _token(oc) or str(_get(oc, 'name') or id(oc))
             if ckey not in comp_id_by_key:
                 c_steps, c_toks = extract_for_comp(oc, allow_unscoped=False)
-                if not c_steps:
+                sub_comps, sub_insts, sub_joints, sub_ref_map = extract_assembly(oc, depth=depth + 1)
+                if not c_steps and not sub_comps:
                     continue
                 cid = _slug_id(_get(oc, 'name') or 'part', 'part', taken_comp_ids)
                 comp_id_by_key[ckey] = cid
-                components_dsl.append({
+                child_refs_by_ckey[ckey] = sub_ref_map
+                c_entry: Dict[str, Any] = {
                     'id': cid,
                     'name': str(_get(oc, 'name') or cid),
-                    'timeline': c_steps,
-                })
+                }
+                if c_steps:
+                    c_entry['timeline'] = c_steps
+                if sub_comps:
+                    c_entry['components'] = sub_comps
+                    if sub_insts:
+                        c_entry['instances'] = sub_insts
+                    if sub_joints:
+                        c_entry['joints'] = sub_joints
+                comps_out.append(c_entry)
                 for t in c_toks:
                     if t not in synced_tokens:
                         synced_tokens.append(t)
@@ -2123,9 +2019,24 @@ def import_design(
                 vals = [_fmt_num(trans.x * CM), _fmt_num(trans.y * CM), _fmt_num(trans.z * CM)]
                 pos = [_fmt_mm(v) if v != 0 else 0 for v in vals]
             iid = _slug_id(_get(o, 'name') or cid, cid, taken_inst_ids)
-            instances_dsl.append({'id': iid, 'component': cid, 'position': pos})
+            inst_entry: Dict[str, Any] = {'id': iid, 'component': cid, 'position': pos}
+            if bool(_get(o, 'isGrounded', False)):
+                inst_entry['grounded'] = True
+            insts_out.append(inst_entry)
             if otok:
-                occ_tokens.append(otok)
+                occ_ref_by_key[otok] = iid
+                if depth == 0:
+                    occ_tokens.append(otok)
+            oname = str(_get(o, 'name') or '')
+            if oname:
+                occ_ref_by_key[f'name:{oname}'] = iid
+            for sub_k, sub_ref in child_refs_by_ckey.get(ckey, {}).items():
+                occ_ref_by_key.setdefault(sub_k, sub_ref)
+
+        joints_out = _extract_as_built_joints(parent_comp, occ_ref_by_key) if comps_out else []
+        return comps_out, insts_out, joints_out, occ_ref_by_key
+
+    components_dsl, instances_dsl, joints_dsl, _top_refs = extract_assembly(target_comp, depth=0)
 
     if not top_steps and not components_dsl:
         target_label = _get(target_comp, 'name') or 'design'
@@ -2140,10 +2051,10 @@ def import_design(
         if pname and pexpr is not None and _dsl.NAME_RE.match(str(pname)):
             all_user_params[str(pname)] = str(pexpr).strip()
 
-    # Include any parameter referenced by the imported steps/instances (plus transitive dependencies),
+    # Include any parameter referenced by the imported steps/instances/joints (plus transitive dependencies),
     # and any user parameter not owned by another VibeShaper chat.
     other_set = set(other_fusion_params or ())
-    blob = repr(top_steps) + repr(components_dsl) + repr(instances_dsl)
+    blob = repr(top_steps) + repr(components_dsl) + repr(instances_dsl) + repr(joints_dsl)
     referenced = {w for w in re.findall(r'[A-Za-z_]\w*', blob) if w in all_user_params}
     todo = list(referenced)
     while todo:
@@ -2160,11 +2071,19 @@ def import_design(
     selected_params = _toposort_parameters(selected_params)
 
     d: Dict[str, Any] = {'name': part_name, 'parameters': selected_params}
+    if not components_dsl:
+        imp_mat, imp_col = _read_comp_finish(target_comp)
+        if imp_mat and imp_mat.lower() != 'steel':
+            d['material'] = imp_mat
+        if imp_col:
+            d['color'] = imp_col
     if top_steps or not components_dsl:
         d['timeline'] = top_steps
     if components_dsl:
         d['components'] = components_dsl
         d['instances'] = instances_dsl
+        if joints_dsl:
+            d['joints'] = joints_dsl
 
     _dsl.validate(copy.deepcopy(d))
 
@@ -2175,7 +2094,7 @@ def import_design(
         if target_occ is not None
         else {'mode': 'new_body', 'label': None}
     )
-    feature_count = len(top_steps) + sum(len(c['timeline']) for c in components_dsl)
+    feature_count = _dsl.count_steps(d)
 
     return {
         'ok': True,

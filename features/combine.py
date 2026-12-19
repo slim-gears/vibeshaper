@@ -8,6 +8,7 @@ class CombineFeature(BaseFeature):
     name = 'Combine'
     order = 110
     target_key = 'target'
+    fusion_kind = 'Combine'
     schema = {
         'target': {'type': 'string'},
         'tools': {'type': 'array', 'items': {'type': 'string'}},
@@ -59,3 +60,11 @@ class CombineFeature(BaseFeature):
         inp.isKeepToolBodies = bool(step.get('keep_tools', False))
         feat = combines.add(inp)
         ctx.add_feature(step, feat)
+
+    def sync_step(self, step, entity, ctx):
+        changed = ctx.sync_mode(step, entity, 'join')
+        keep = ctx.get(entity, 'isKeepToolBodies')
+        if isinstance(keep, bool) and keep != step.get('keep_tools', False):
+            step['keep_tools'] = keep
+            changed = True
+        return changed

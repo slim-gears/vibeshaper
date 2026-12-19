@@ -8,6 +8,7 @@ class RevolveFeature(BaseFeature):
     name = 'Revolve'
     order = 30
     target_key = 'sketch'
+    fusion_kind = 'Revolve'
     schema = {
         'sketch': {'type': 'string'},
         'axis': JS_AXIS,
@@ -48,3 +49,51 @@ class RevolveFeature(BaseFeature):
         inp.setAngleExtent(False, adsk.core.ValueInput.createByString(ctx.angle_ex(angle_str)))
         feat = revolves.add(inp)
         ctx.add_feature(step, feat, default_id=step['sketch'])
+
+    def default_step_id(self, step):
+        return step.get('id') or step.get('sketch')
+
+    def update_step(self, old_step, new_step, entity, ctx):
+        if ({k: v for k, v in old_step.items() if k != 'angle'}
+                != {k: v for k, v in new_step.items() if k != 'angle'}):
+            return False
+        return ctx.set_param(
+            entity,
+            (('extentDefinition', 'angle'), ('angle',)),
+            ctx.angle_ex(str(new_step.get('angle', '360 deg'))),
+            role='angle', unit='deg',
+        )
+
+    def sync_step(self, step, entity, ctx):
+        changed = ctx.sync_mode(step, entity, 'new_body')
+        expr = ctx.first_param_expr(
+            entity, (('extentDefinition', 'angle'), ('angle',)),
+            role='angle', unit='deg',
+        ) or ctx.first_param_expr(entity, ())
+        if expr:
+            u_expr = ctx.unmap(expr)
+            old_angle = step.get('angle', '360 deg')
+            if not ctx.same_expr(old_angle, u_expr, 'deg'):
+                step['angle'] = ctx.clean_expr(u_expr, 'deg')
+                changed = True
+        return changed
+
+    def extract_step(self, entity, ctx):
+        out = []
+        sk = ctx.sketch_from_profiles(entity)
+        sid = ctx.ensure_sketch_id(sk, out)
+        if not sid:
+            return []
+        axis = ctx.infer_axis(ctx.get(entity, 'axis'), 'z')
+        expr = ctx.first_param_expr(
+            entity, (('extentDefinition', 'angle'), ('angle',)),
+            role='angle', unit='deg',
+        ) or ctx.first_param_expr(entity, ()) or '360 deg'
+        mode = ctx.read_mode(entity, 'new_body')
+        fid = ctx.slug_id(ctx.get(entity, 'name') or f'{sid}_rev', 'revolve', False)
+        ctx.register_id(entity, fid, False)
+        out.append({
+            'op': self.op, 'id': fid, 'sketch': sid, 'axis': axis,
+            'angle': ctx.clean_expr(ctx.unmap(expr), 'deg'), 'mode': mode,
+        })
+        return out

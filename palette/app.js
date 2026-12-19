@@ -321,13 +321,18 @@
       h('div', { class: 'examples' }, EXAMPLES.map(([title, text]) =>
         h('button', { class: 'example', onclick: () => { setInput(text); $('input').focus(); } },
           h('b', { text: title }), h('span', { text: text.length > 78 ? text.slice(0, 76) + '…' : text })))),
-      h('div', { class: 'row', style: 'display:flex;justify-content:center;margin-top:8px' },
+      h('div', { class: 'row', style: 'display:flex;justify-content:center;gap:8px;flex-wrap:wrap;margin-top:8px' },
+        h('button', {
+          class: 'btn ghost', id: 'openJsonEmpty', type: 'button', disabled: S.busy,
+          title: 'Open a VibeShaper JSON / .vshaper file from disk (supports relative "include" sub-components)',
+          onclick: () => send('open_json'),
+        }, icon('folder', 'i-sm'), 'Open JSON file…'),
         h('button', {
           class: 'btn ghost', id: 'importDesign', type: 'button', disabled: S.busy,
           title: 'Import the selected component (or the open design timeline) into this chat as a VibeShaper JSON DSL',
           onclick: () => send('import_design'),
         }, icon('refresh', 'i-sm'), 'Import from Fusion 360')),
-      h('div', { class: 'tip', text: 'Tip: paste DSL JSON starting with { to build it directly, or right-click any component in Fusion to import it.' }));
+      h('div', { class: 'tip', text: 'Tip: open a .json file, paste DSL JSON starting with { to build it directly, or right-click any component in Fusion to import it.' }));
   }
 
   function renderTurn(t) {
@@ -1233,6 +1238,10 @@
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
     });
     $('send').addEventListener('click', submit);
+    $('openJson').addEventListener('click', () => {
+      if (S.busy) { toast('Wait for the current build, or stop it first'); return; }
+      send('open_json');
+    });
     $('newChat').addEventListener('click', newChat);
     $('chatSwitch').addEventListener('click', () => togglePopover($('chatMenu'), $('chatSwitch'), 'left', () => { deletingChat = null; $('chatMenu').style.width = ''; renderChatMenu(); }));
     $('modelChip').addEventListener('click', openModelMenu);

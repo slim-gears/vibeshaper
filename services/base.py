@@ -20,13 +20,15 @@ class ServiceHost:
     run_tool: Callable[[str, Dict[str, Any]], Dict[str, Any]]
     dsl_spec: Callable[[], str]
     validate_dsl: Callable[[Any], Dict[str, Any]]
-    build_dsl: Callable[[Any, bool, Any], Dict[str, Any]]
+    build_dsl: Callable[..., Dict[str, Any]]
     get_current_dsl: Callable[[], Dict[str, Any]]
-    set_parameter: Callable[[str, str], Dict[str, Any]]
+    set_parameter: Callable[..., Dict[str, Any]]
     get_bom: Callable[[], Dict[str, Any]]
     log: Callable[[str], None]
-    sync_dsl: Optional[Callable[[], Dict[str, Any]]] = None
+    sync_dsl: Optional[Callable[..., Dict[str, Any]]] = None
     import_dsl: Optional[Callable[..., Dict[str, Any]]] = None
+    list_documents: Optional[Callable[[], Dict[str, Any]]] = None
+    activate_document: Optional[Callable[[str], Dict[str, Any]]] = None
 
 
 class BaseService:

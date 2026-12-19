@@ -6,6 +6,7 @@ also works as a standalone stdio-to-HTTP bridge when invoked directly (`python s
 """
 import argparse
 import http.server
+import inspect
 import json
 import os
 import sys
@@ -27,7 +28,49 @@ SERVER_INFO = {'name': 'vibeshaper-fusion360', 'version': '0.11.0'}
 _RO_ANNOTATIONS = {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}
 _RW_ANNOTATIONS = {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}
 
+_DOC_ID_PROP = {
+    'type': 'string',
+    'description': (
+        'Target Fusion 360 document_id (from get_overview, list_documents, or a previous build_dsl / get_current_dsl). '
+        'Required so writes are refused if the user switched to a different Fusion 360 project.'
+    ),
+}
+_CHAT_ID_PROP = {
+    'type': 'string',
+    'description': (
+        'Optional VibeShaper chat_id (from get_current_dsl or build_dsl) to pin updates to a specific part chat '
+        'within the document; refused if that chat does not exist in the active document.'
+    ),
+}
+
 BUILTIN_TOOLS: List[Dict[str, Any]] = [
+    {
+        'name': 'list_documents',
+        'description': (
+            'List all open Autodesk Fusion 360 document tabs with their stable document_id, name, active status, '
+            'and saved VibeShaper chats. Use this to verify which project is active or find a document_id.'
+        ),
+        'inputSchema': {'type': 'object', 'properties': {}},
+        'annotations': dict(_RO_ANNOTATIONS),
+    },
+    {
+        'name': 'activate_document',
+        'description': (
+            'Switch Autodesk Fusion 360 to an already-open document tab by document_id (from list_documents or '
+            'get_overview). Only call when you intentionally need to switch tabs back to a target project.'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'document_id': {
+                    'type': 'string',
+                    'description': 'The document_id of an already-open Fusion 360 document tab to activate.',
+                },
+            },
+            'required': ['document_id'],
+        },
+        'annotations': dict(_RW_ANNOTATIONS),
+    },
     {
         'name': 'get_dsl_spec',
         'description': (
@@ -40,34 +83,57 @@ BUILTIN_TOOLS: List[Dict[str, Any]] = [
     },
     {
         'name': 'validate_dsl',
-        'description': 'Validate a VibeShaper JSON DSL design object (schema, references, and parameter expressions) without building it in Fusion 360.',
-        'inputSchema': {
-            'type': 'object',
-            'properties': {
-                'dsl': {
-                    'type': 'object',
-                    'description': 'The VibeShaper DSL design object to validate.',
-                },
-            },
-            'required': ['dsl'],
-        },
-        'annotations': dict(_RO_ANNOTATIONS),
-    },
-    {
-        'name': 'build_dsl',
         'description': (
-            'Validate and build a parametric VibeShaper JSON DSL design directly in the active Autodesk Fusion 360 '
-            'document inside an atomic transaction. Replaces the current version of the active chat (or starts a new '
-            'chat when new_chat=true). If Fusion fails to build a step, the transaction rolls back automatically and '
-            'the exact CAD kernel traceback is returned.'
+            'Validate a VibeShaper JSON DSL design (schema, references, includes, and parameter expressions) '
+            'without building it in Fusion 360. Pass either an inline `dsl` object (with optional `base_dir` for '
+            'relative `"include"` paths) or a local `.json` file `path`.'
         ),
         'inputSchema': {
             'type': 'object',
             'properties': {
                 'dsl': {
                     'type': 'object',
-                    'description': 'Complete VibeShaper DSL design object with "parameters" and "timeline" (or "components").',
+                    'description': 'The inline VibeShaper DSL design object to validate (alternative to `path`).',
                 },
+                'path': {
+                    'type': 'string',
+                    'description': 'Path to a VibeShaper `.json` design file on disk; resolves relative `"include"` paths against its folder.',
+                },
+                'base_dir': {
+                    'type': 'string',
+                    'description': 'Optional base directory for resolving relative `"include"` paths inside inline `dsl`.',
+                },
+            },
+        },
+        'annotations': dict(_RO_ANNOTATIONS),
+    },
+    {
+        'name': 'build_dsl',
+        'description': (
+            'Validate and build a parametric VibeShaper JSON DSL design directly in the target Autodesk Fusion 360 '
+            'document inside an atomic transaction. Pass either an inline `dsl` object (with optional `base_dir`) '
+            'or a `.json` file `path` on disk (recommended for modular multi-file designs using `"include"`). '
+            'Requires document_id (from get_overview or list_documents) and refuses to write if the user switched '
+            'Fusion 360 to a different document. Replaces the current version of the active (or specified chat_id) '
+            'chat, or starts a new chat when new_chat=true.'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'dsl': {
+                    'type': 'object',
+                    'description': 'Complete inline VibeShaper DSL design object (alternative to `path`).',
+                },
+                'path': {
+                    'type': 'string',
+                    'description': 'Path to a VibeShaper `.json` file on disk; resolves `"include"` sub-components automatically.',
+                },
+                'base_dir': {
+                    'type': 'string',
+                    'description': 'Optional base directory for resolving relative `"include"` paths inside inline `dsl`.',
+                },
+                'document_id': dict(_DOC_ID_PROP),
+                'chat_id': dict(_CHAT_ID_PROP),
                 'new_chat': {
                     'type': 'boolean',
                     'description': 'If true, build as a separate new part/chat instead of replacing the active chat version.',
@@ -77,27 +143,36 @@ BUILTIN_TOOLS: List[Dict[str, Any]] = [
                     'enum': ['component', 'new_body'],
                     'description': 'Optional build target mode ("component" for its own component, "new_body" for root bodies).',
                 },
+                'force_rebuild': {
+                    'type': 'boolean',
+                    'description': 'If true, bypass incremental delta updates and perform a full delete-and-rebuild.',
+                },
             },
-            'required': ['dsl'],
+            'required': ['document_id'],
         },
         'annotations': dict(_RW_ANNOTATIONS),
     },
     {
         'name': 'get_current_dsl',
-        'description': 'Return the active chat title, current version number, and full VibeShaper JSON DSL of the part currently built in Fusion 360.',
+        'description': 'Return the active document_id, chat_id, title, current version number, and full VibeShaper JSON DSL of the part currently built in Fusion 360.',
         'inputSchema': {'type': 'object', 'properties': {}},
         'annotations': dict(_RO_ANNOTATIONS),
     },
     {
         'name': 'set_parameter',
-        'description': 'Update a user parameter expression (e.g. "50 mm") in the active Fusion 360 design.',
+        'description': (
+            'Update a user parameter expression (e.g. "50 mm") in the target Fusion 360 document. '
+            'Requires document_id and refuses to write if another document is active.'
+        ),
         'inputSchema': {
             'type': 'object',
             'properties': {
                 'name': {'type': 'string', 'description': 'Parameter name in the current design.'},
                 'expression': {'type': 'string', 'description': 'New expression (e.g. "45 mm" or "width * 2").'},
+                'document_id': dict(_DOC_ID_PROP),
+                'chat_id': dict(_CHAT_ID_PROP),
             },
-            'required': ['name', 'expression'],
+            'required': ['name', 'expression', 'document_id'],
         },
         'annotations': dict(_RW_ANNOTATIONS),
     },
@@ -110,11 +185,18 @@ BUILTIN_TOOLS: List[Dict[str, Any]] = [
     {
         'name': 'sync_dsl',
         'description': (
-            'Deterministically inspect the active Fusion 360 design for manual user edits (changed or added user parameters, '
+            'Deterministically inspect the target Fusion 360 design for manual user edits (changed or added user parameters, '
             'edited sketch dimensions/curves, modified feature dimensions, moved components, and newly added timeline features) '
-            'and sync them back into the active version\'s VibeShaper JSON DSL in-place without rebuilding geometry.'
+            'and sync them back into the active (or specified chat_id) version\'s VibeShaper JSON DSL in-place without rebuilding geometry.'
         ),
-        'inputSchema': {'type': 'object', 'properties': {}},
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'document_id': dict(_DOC_ID_PROP),
+                'chat_id': dict(_CHAT_ID_PROP),
+            },
+            'required': ['document_id'],
+        },
         'annotations': dict(_RW_ANNOTATIONS),
     },
     {
@@ -126,6 +208,7 @@ BUILTIN_TOOLS: List[Dict[str, Any]] = [
         'inputSchema': {
             'type': 'object',
             'properties': {
+                'document_id': dict(_DOC_ID_PROP),
                 'component': {
                     'type': 'string',
                     'description': 'Optional component or occurrence name to import. If omitted, imports the current viewport selection or root design.',
@@ -135,10 +218,24 @@ BUILTIN_TOOLS: List[Dict[str, Any]] = [
                     'description': 'If true, always create a new chat for the imported component.',
                 },
             },
+            'required': ['document_id'],
         },
         'annotations': dict(_RW_ANNOTATIONS),
     },
 ]
+
+
+def _call_host(fn, *args, **kwargs):
+    """Call a ServiceHost callback, forwarding only keyword arguments its signature accepts."""
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return fn(*args, **kwargs)
+        accepted = {k: v for k, v in kwargs.items() if k in params}
+        return fn(*args, **accepted)
+    except (TypeError, ValueError):
+        return fn(*args)
 
 
 def _format_tool_result(res: Any) -> Dict[str, Any]:
@@ -162,7 +259,7 @@ def _format_tool_result(res: Any) -> Dict[str, Any]:
     return {'content': content, 'isError': is_err}
 
 
-def handle_rpc(msg: Dict[str, Any], host: ServiceHost) -> Optional[Dict[str, Any]]:
+def handle_rpc(msg: Dict[str, Any], host: ServiceHost, on_progress: Any = None) -> Optional[Dict[str, Any]]:
     """Process a single JSON-RPC 2.0 request or notification against `host`."""
     if not isinstance(msg, dict):
         return {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32600, 'message': 'Invalid Request'}}
@@ -193,9 +290,11 @@ def handle_rpc(msg: Dict[str, Any], host: ServiceHost) -> Optional[Dict[str, Any
                 'serverInfo': dict(SERVER_INFO),
                 'instructions': (
                     'VibeShaper MCP server connected to Autodesk Fusion 360. '
-                    'Use get_overview / list_components / get_body / capture_viewport to inspect the active 3D design, '
-                    'get_dsl_spec to read the VibeShaper parametric JSON DSL reference, and build_dsl to build or update '
-                    'parametric 3D CAD geometry in Fusion 360.'
+                    'Start by calling list_documents or get_overview to obtain the target document_id. '
+                    'Always pass document_id (and chat_id once returned) on write tools (build_dsl, set_parameter, '
+                    'sync_dsl, import_dsl). If a write fails with document_mismatch because the user switched Fusion '
+                    'tabs, do NOT overwrite the newly active document — ask the user or call activate_document to '
+                    'switch back to the intended project first.'
                 ),
             })
         if method == 'ping':
@@ -220,25 +319,47 @@ def handle_rpc(msg: Dict[str, Any], host: ServiceHost) -> Optional[Dict[str, Any
         if method == 'tools/call':
             name = str(params.get('name') or '')
             args = params.get('arguments') if isinstance(params.get('arguments'), dict) else {}
-            if name == 'get_dsl_spec':
+            if name == 'list_documents':
+                res = (host.list_documents() if host.list_documents is not None
+                       else {'ok': False, 'error': 'list_documents is not available'})
+            elif name == 'activate_document':
+                res = (host.activate_document(str(args.get('document_id') or ''))
+                       if host.activate_document is not None
+                       else {'ok': False, 'error': 'activate_document is not available'})
+            elif name == 'get_dsl_spec':
                 res = {'spec': host.dsl_spec()}
             elif name == 'validate_dsl':
-                res = host.validate_dsl(args.get('dsl'))
+                res = _call_host(
+                    host.validate_dsl, args.get('dsl'),
+                    path=args.get('path'), base_dir=args.get('base_dir'),
+                )
             elif name == 'build_dsl':
-                res = host.build_dsl(args.get('dsl'), bool(args.get('new_chat', False)), args.get('mode'))
+                res = _call_host(
+                    host.build_dsl, args.get('dsl'), bool(args.get('new_chat', False)), args.get('mode'),
+                    document_id=args.get('document_id'), chat_id=args.get('chat_id'),
+                    require_document_id=True, on_progress=on_progress,
+                    path=args.get('path'), base_dir=args.get('base_dir'),
+                    force_rebuild=bool(args.get('force_rebuild', False)),
+                )
             elif name == 'get_current_dsl':
                 res = host.get_current_dsl()
             elif name == 'set_parameter':
-                res = host.set_parameter(str(args.get('name') or ''), str(args.get('expression') or ''))
+                res = _call_host(
+                    host.set_parameter, str(args.get('name') or ''), str(args.get('expression') or ''),
+                    document_id=args.get('document_id'), chat_id=args.get('chat_id'), require_document_id=True,
+                )
             elif name == 'get_bom':
                 res = host.get_bom()
             elif name == 'sync_dsl':
-                res = host.sync_dsl() if host.sync_dsl is not None else {'ok': False, 'error': 'sync_dsl is not available'}
+                res = (_call_host(host.sync_dsl, document_id=args.get('document_id'),
+                                  chat_id=args.get('chat_id'), require_document_id=True)
+                       if host.sync_dsl is not None else {'ok': False, 'error': 'sync_dsl is not available'})
             elif name == 'import_dsl':
-                res = (host.import_dsl(args.get('component'), bool(args.get('new_chat', False)))
+                res = (_call_host(host.import_dsl, args.get('component'), bool(args.get('new_chat', False)),
+                                  document_id=args.get('document_id'), require_document_id=True)
                        if host.import_dsl is not None else {'ok': False, 'error': 'import_dsl is not available'})
             else:
-                res = host.run_tool(name, args)
+                res = _call_host(host.run_tool, name, args, on_progress=on_progress)
             return ok(_format_tool_result(res))
         if method == 'resources/list':
             return ok({
@@ -375,6 +496,49 @@ class MCPService(BaseService):
                         self.end_headers()
                         return
                     return self._send_json(200, replies)
+                req_params = msg.get('params') if isinstance(msg, dict) and isinstance(msg.get('params'), dict) else {}
+                meta = req_params.get('_meta') if isinstance(req_params.get('_meta'), dict) else {}
+                progress_token = meta.get('progressToken')
+                accept = str(self.headers.get('Accept') or '').lower()
+                want_sse = (
+                    progress_token is not None
+                    and 'text/event-stream' in accept
+                    and isinstance(msg, dict)
+                    and msg.get('method') == 'tools/call'
+                    and 'id' in msg
+                )
+                if want_sse:
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+                    self.send_header('Cache-Control', 'no-cache')
+                    self.send_header('Connection', 'close')
+                    self.end_headers()
+                    self.close_connection = True
+                    write_lock = threading.Lock()
+
+                    def _send_sse(obj: Dict[str, Any]):
+                        frame = f'data: {json.dumps(obj, default=str)}\n\n'.encode('utf-8')
+                        with write_lock:
+                            self.wfile.write(frame)
+                            self.wfile.flush()
+
+                    def _on_prog(done: Any, total: Any, label: str):
+                        try:
+                            p_params: Dict[str, Any] = {
+                                'progressToken': progress_token,
+                                'progress': done,
+                                'message': str(label),
+                            }
+                            if total:
+                                p_params['total'] = total
+                            _send_sse({'jsonrpc': '2.0', 'method': 'notifications/progress', 'params': p_params})
+                        except Exception:
+                            pass
+
+                    reply = handle_rpc(msg, svc._host, on_progress=_on_prog)
+                    if reply is not None:
+                        _send_sse(reply)
+                    return
                 reply = handle_rpc(msg, svc._host)
                 if reply is None:
                     self.send_response(202)
@@ -454,16 +618,22 @@ def _make_offline_host(url: str) -> ServiceHost:
             return _toolbox.run(kit, name, args or {}, _toolbox.ToolContext(None, None, {}))
         return {'error': not_open}
 
-    def _validate(raw: Any) -> Dict[str, Any]:
+    def _validate(raw: Any = None, path: Optional[str] = None, base_dir: Optional[str] = None) -> Dict[str, Any]:
         try:
-            d = json.loads(_llm.clean_json(raw)) if isinstance(raw, str) else raw
+            if path and str(path).strip():
+                d = _dsl.load(str(path).strip())
+            elif raw is not None:
+                d = json.loads(_llm.clean_json(raw)) if isinstance(raw, str) else raw
+                d = _dsl.resolve_includes(d, base_dir=base_dir)
+            else:
+                raise ValueError('provide either "dsl" or "path"')
             _dsl.validate(d)
             rows = _bom.collect(d)
             return {
                 'valid': True,
                 'name': d.get('name', ''),
                 'parameters': len(d.get('parameters') or {}),
-                'timeline_steps': len(d.get('timeline') or []),
+                'timeline_steps': _dsl.count_steps(d),
                 'components': len(d.get('components') or []),
                 'bom_rows': len(rows or []),
             }
@@ -475,13 +645,15 @@ def _make_offline_host(url: str) -> ServiceHost:
         run_tool=_run_tool,
         dsl_spec=lambda: _llm.SYSTEM,
         validate_dsl=_validate,
-        build_dsl=lambda d, new_chat=False, mode=None: {'ok': False, 'error': not_open},
+        build_dsl=lambda d, new_chat=False, mode=None, **kw: {'ok': False, 'error': not_open},
         get_current_dsl=lambda: {'error': not_open},
-        set_parameter=lambda n, e: {'ok': False, 'error': not_open},
+        set_parameter=lambda n, e, **kw: {'ok': False, 'error': not_open},
         get_bom=lambda: {'error': not_open},
         log=lambda *_: None,
-        sync_dsl=lambda: {'ok': False, 'error': not_open},
-        import_dsl=lambda component=None, new_chat=False: {'ok': False, 'error': not_open},
+        sync_dsl=lambda **kw: {'ok': False, 'error': not_open},
+        import_dsl=lambda component=None, new_chat=False, **kw: {'ok': False, 'error': not_open},
+        list_documents=lambda: {'ok': False, 'error': not_open},
+        activate_document=lambda document_id: {'ok': False, 'error': not_open},
     )
 
 
