@@ -4,6 +4,14 @@ All notable changes to VibeShaper (called PromptCAD up to 0.2.0). The format fol
 
 ## [Unreleased]
 
+## [0.12.2]
+
+### Added
+- **Permission-gated Autodesk Fusion add-in setup in `vibeshaper-dsl` skill.** When `vibeshaper-fusion360` MCP tools aren't connected, the skill now asks for explicit user permission before offering to download and extract the latest `VibeShaper-*.zip` release into Fusion's `AddIns` folder (Windows/macOS), or continues offline.
+
+### Changed
+- **Updated branding to "Autodesk Fusion"** across `plugin.json`, `.claude-plugin/plugin.json`, and `skills/vibeshaper-dsl/SKILL.md` (keeping both `autodesk-fusion` and `fusion360` search keywords).
+
 ## [0.12.1]
 
 ### Added
@@ -157,7 +165,8 @@ First public version.
 - **Pluggable tools**: toolkits are plugins in `tools/`, like providers.
 - Settings and logs are kept in the user's own folder (`%APPDATA%\PromptCAD`, `~/Library/Application Support/PromptCAD`), outside the add-in.
 
-[Unreleased]: https://github.com/slim-gears/vibeshaper/compare/v0.12.1...HEAD
+[Unreleased]: https://github.com/slim-gears/vibeshaper/compare/v0.12.2...HEAD
+[0.12.2]: https://github.com/slim-gears/vibeshaper/compare/v0.12.1...v0.12.2
 [0.12.1]: https://github.com/slim-gears/vibeshaper/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/slim-gears/vibeshaper/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/slim-gears/vibeshaper/compare/v0.10.0...v0.11.0
