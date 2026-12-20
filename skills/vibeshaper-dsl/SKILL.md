@@ -2,13 +2,13 @@
 name: vibeshaper-dsl
 description: >-
   Design, inspect, validate, and build parametric 3D CAD parts, assemblies, and BOMs in Autodesk
-  Fusion 360 using the VibeShaper JSON DSL and the vibeshaper-fusion360 MCP server. Use when the
+  Fusion using the VibeShaper JSON DSL and the vibeshaper-fusion360 MCP server. Use when the
   user asks to create, modify, inspect, or review a 3D CAD design or VibeShaper JSON file.
 ---
 
-# VibeShaper Fusion 360 CAD & DSL Skill
+# VibeShaper Autodesk Fusion CAD & DSL Skill
 
-Design, validate, build, and visually verify parametric 3D CAD models in Autodesk Fusion 360 using the VibeShaper JSON DSL and the `vibeshaper-fusion360` MCP tools.
+Design, validate, build, and visually verify parametric 3D CAD models in Autodesk Fusion using the VibeShaper JSON DSL and the `vibeshaper-fusion360` MCP tools.
 
 ## Authoritative Specification (Self-Contained)
 
@@ -18,7 +18,37 @@ Design, validate, build, and visually verify parametric 3D CAD models in Autodes
 
 > **Do NOT explore source or unrelated files:** `DSL_SPEC.md` (and `get_dsl_spec`) is auto-generated from all registered `features/`, `features/entities/`, and `shapes/` plugins and is 100% self-contained (including every shape macro's keys, presets, coordinate frame, and edge selector options). Do **not** list directories or read `VibeShaper/*.py`, `features/*.py`, `shapes/*.py`, `examples/*.json`, or unrelated `.json` files in the workspace unless the user explicitly asks to inspect or edit them.
 
-## Live Fusion 360 MCP Workflow (`vibeshaper-fusion360`)
+## If `vibeshaper-fusion360` MCP Tools Are Unavailable (First-Time Setup)
+
+The plugin connects to the local VibeShaper add-in running inside Autodesk Fusion (`http://127.0.0.1:18765/mcp`). If the `vibeshaper-fusion360` MCP tools are missing or disconnected when the user wants to build or inspect in Autodesk Fusion:
+
+1. **Explain & ask for explicit permission first** (never download files or modify the user's Autodesk Fusion `AddIns` folder silently):
+   - Let the user know that either Autodesk Fusion is not running with the VibeShaper add-in enabled (**Utilities → Add-Ins → VibeShaper → Run**, with **Settings → Services → MCP Server** on), or the Fusion add-in is not installed yet.
+   - Offer to either:
+     - **Install the latest VibeShaper Fusion add-in automatically** into their Fusion `AddIns` folder (after their explicit confirmation), or
+     - **Author the `.json` DSL design offline right now** so they can load it later via **Insert → Insert VibeShaper Design…**.
+2. **Only after the user explicitly approves installation**, download and extract the latest release archive (`VibeShaper-<version>.zip`, which already contains a top-level `VibeShaper/` folder) from `https://api.github.com/repos/slim-gears/vibeshaper/releases/latest` into Fusion's `AddIns` directory:
+   - **Windows (`%APPDATA%\Autodesk\Autodesk Fusion 360\API\AddIns`):**
+     ```powershell
+     $addins = Join-Path $env:APPDATA 'Autodesk\Autodesk Fusion 360\API\AddIns'
+     New-Item -ItemType Directory -Force -Path $addins | Out-Null
+     $rel = Invoke-RestMethod 'https://api.github.com/repos/slim-gears/vibeshaper/releases/latest'
+     $asset = $rel.assets | Where-Object { $_.name -like 'VibeShaper-*.zip' } | Select-Object -First 1
+     $zip = Join-Path $env:TEMP $asset.name
+     Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip
+     Expand-Archive -Path $zip -DestinationPath $addins -Force
+     Remove-Item $zip -Force
+     ```
+   - **macOS (`~/Library/Application Support/Autodesk/Autodesk Fusion 360/API/AddIns`):**
+     ```bash
+     ADDINS="$HOME/Library/Application Support/Autodesk/Autodesk Fusion 360/API/AddIns"
+     mkdir -p "$ADDINS"
+     URL=$(curl -fsSL https://api.github.com/repos/slim-gears/vibeshaper/releases/latest | grep -oE 'https://[^"]+VibeShaper-[^"]+\.zip' | head -n1)
+     curl -fsSL "$URL" -o /tmp/VibeShaper.zip && unzip -oq /tmp/VibeShaper.zip -d "$ADDINS" && rm -f /tmp/VibeShaper.zip
+     ```
+3. **After extracting**, instruct the user to open Autodesk Fusion, press **Shift + S** → **Add-Ins** → select **VibeShaper** → click **Run** (optionally check *Run on Startup*), and then reconnect/refresh the MCP server in Antigravity.
+
+## Live Autodesk Fusion MCP Workflow (`vibeshaper-fusion360`)
 
 When the `vibeshaper-fusion360` MCP tools are available, interact directly with the active Fusion 360 session:
 
