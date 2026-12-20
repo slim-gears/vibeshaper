@@ -44,8 +44,12 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           mkdir -p build dist
-          # Only committed files, minus those marked export-ignore in .gitattributes
           git archive --format=tar --prefix=VibeShaper/ HEAD | tar -x -C build
+          # Strip dev/test/doc files not needed to run the Fusion add-in
+          rm -rf build/VibeShaper/.github build/VibeShaper/.gitattributes build/VibeShaper/.gitignore \
+            build/VibeShaper/CONTRIBUTING.md build/VibeShaper/AGENTS.md build/VibeShaper/CLAUDE.md \
+            build/VibeShaper/GEMINI.md build/VibeShaper/test_dsl.py build/VibeShaper/sample.json \
+            build/VibeShaper/settings.example.json build/VibeShaper/examples build/VibeShaper/docs
           python - <<'PY'
           import json, os, pathlib
           p = pathlib.Path('build/VibeShaper/VibeShaper.manifest')
