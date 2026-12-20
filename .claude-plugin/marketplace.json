@@ -1,0 +1,26 @@
+{
+  "name": "slim-gears",
+  "owner": {
+    "name": "Denis Itskovich",
+    "url": "https://github.com/slim-gears"
+  },
+  "metadata": {
+    "description": "VibeShaper parametric CAD plugin for Autodesk Fusion"
+  },
+  "plugins": [
+    {
+      "name": "vibeshaper",
+      "description": "Design, inspect, and build parametric 3D CAD parts and assemblies in Autodesk Fusion via a declarative JSON DSL and local MCP server.",
+      "version": "0.12.2",
+      "author": {
+        "name": "Denis Itskovich",
+        "url": "https://github.com/slim-gears/vibeshaper"
+      },
+      "homepage": "https://github.com/slim-gears/vibeshaper",
+      "repository": "https://github.com/slim-gears/vibeshaper",
+      "license": "MIT",
+      "category": "development",
+      "source": "./"
+    }
+  ]
+}
