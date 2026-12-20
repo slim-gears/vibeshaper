@@ -1,7 +1,7 @@
 {
   "name": "vibeshaper",
   "version": "0.12.1",
-  "description": "Design, inspect, and build parametric 3D CAD parts and assemblies in Autodesk Fusion 360 via a declarative JSON DSL and local MCP server.",
+  "description": "Design, inspect, and build parametric 3D CAD parts and assemblies in Autodesk Fusion via a declarative JSON DSL and local MCP server.",
   "author": {
     "name": "Denis Itskovich",
     "url": "https://github.com/slim-gears/vibeshaper"

@@ -3,7 +3,7 @@
   "name": "vibeshaper",
   "displayName": "VibeShaper",
   "version": "0.12.1",
-  "description": "Design, inspect, and build parametric 3D CAD parts and assemblies in Autodesk Fusion 360 via a declarative JSON DSL and local MCP server.",
+  "description": "Design, inspect, and build parametric 3D CAD parts and assemblies in Autodesk Fusion via a declarative JSON DSL and local MCP server.",
   "logo": "AddInIcon.svg",
   "author": {
     "name": "Denis Itskovich",
@@ -13,6 +13,7 @@
   "repository": "https://github.com/slim-gears/vibeshaper",
   "license": "MIT",
   "keywords": [
+    "autodesk-fusion",
     "fusion360",
     "cad",
     "parametric",
@@ -22,8 +23,8 @@
     "mcp"
   ],
   "suggestedPrompts": [
-    "Design and build a wall mounting clip for a 25 mm OD PVC pipe in Fusion 360",
-    "Inspect the active Fusion 360 design and create a matching snap-fit lid",
+    "Design and build a wall mounting clip for a 25 mm OD PVC pipe in Autodesk Fusion",
+    "Inspect the active Autodesk Fusion design and create a matching snap-fit lid",
     "Capture the 3D viewport from multiple angles and review the current CAD part"
   ]
 }
