@@ -1575,7 +1575,8 @@ class _BuildExecute(adsk.core.CommandEventHandler):
                 if _job.get('replace') and prev:
                     progress(0, 1, f'Removing v{prev["n"]}')
                     removed = dsl.delete_version(design, prev['group_name'], list(prev.get('param_map', {}).values()),
-                                                 prev.get('occurrences', []), prev.get('synced_tokens', ()))
+                                                 prev.get('occurrences', []), prev.get('synced_tokens', ()),
+                                                 progress=progress)
                     if removed:
                         replaced = prev['n']
                     if removed == 'suppressed':

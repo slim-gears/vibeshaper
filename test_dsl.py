@@ -7426,6 +7426,41 @@ with tempfile.TemporaryDirectory(prefix='vibeshaper-inc-') as _inc_tmp:
     assert _reg_sres['added_steps'] == 0, _reg_sres                                 # Wheel's steps did NOT leak into Link!
     assert _reg_ver['dsl']['joints'][0]['limits']['max'] == 'stroke', _reg_ver      # Symbolic parameter name preserved!
 
+    # 34g. Repeated "include" of the same file containing shape steps must not collide on shape parameter IDs
+    with tempfile.TemporaryDirectory() as _inc_td:
+        _sub_rail = {
+            'name': 'Guide Sub',
+            'parameters': {'rail_len': '150 mm'},
+            'timeline': [],
+            'components': [
+                {'id': 'rail', 'name': 'Linear Rail', 'timeline': [
+                    {'op': 'linear_rail', 'id': 'rail_geo', 'series': 'MGN7', 'length': 'rail_len'},
+                ]},
+            ],
+            'instances': [{'id': 'rail_1', 'component': 'rail'}],
+        }
+        pathlib.Path(_inc_td, 'guide.json').write_text(json.dumps(_sub_rail), encoding='utf-8')
+        _top_inc_shapes = {
+            'name': 'Dual Guides',
+            'parameters': {'len_a': '200 mm', 'len_b': '100 mm'},
+            'timeline': [],
+            'components': [
+                {'id': 'guide_a', 'include': './guide.json', 'parameters': {'rail_len': 'len_a'}},
+                {'id': 'guide_b', 'include': './guide.json', 'parameters': {'rail_len': 'len_b'}},
+            ],
+            'instances': [
+                {'id': 'ga', 'component': 'guide_a'},
+                {'id': 'gb', 'component': 'guide_b', 'position': ['50 mm', 0, 0]},
+            ],
+        }
+        _res_sh = dsl_mod.resolve_includes(_top_inc_shapes, base_dir=_inc_td)
+        assert _res_sh['components'][0]['components'][0]['timeline'][0]['id'] == 'guide_a_rail_geo'
+        assert _res_sh['components'][1]['components'][0]['timeline'][0]['id'] == 'guide_b_rail_geo'
+        _exp_sh = dsl_mod.expand_shapes(_res_sh)
+        dsl_mod.validate(_exp_sh)
+        _bom_sh = bom_mod.collect(_top_inc_shapes, base_dir=_inc_td)
+        assert any('MGN7' in r['Item'] for r in _bom_sh), _bom_sh
+
 # ---------------------------------------------------------------------------
 # 35. 4-Tier Incremental Delta Builder (Open/Closed feature update_step + per-component + suffix + fallback)
 # ---------------------------------------------------------------------------
@@ -7749,13 +7784,23 @@ def _make_d35_design(params_ref):
         def add(self, n, val, u, cmt):
             p = _D35Param(n, val, u)
             up[n] = p
+            params_ref[n] = val
             return p
+
+    class _LiveUM35(_FakeUM33):
+        def evaluateExpression(self, expr, unit=''):
+            live_p = dict(params_ref)
+            for k, p in up.items():
+                if not p.deleted:
+                    live_p[k] = p.expression
+            self._params = live_p
+            return super().evaluateExpression(expr, unit)
 
     return _NS(
         designType=0,
         rootComponent=root,
         timeline=tl,
-        unitsManager=_FakeUM33(params_ref),
+        unitsManager=_LiveUM35(params_ref),
         userParameters=_UPColl(),
         allParameters=_Coll([]),
         findEntityByToken=lambda tok: ([_d35_ent_reg[tok]] if tok in _d35_ent_reg and _d35_ent_reg[tok].isValid else []),
@@ -7944,6 +7989,181 @@ try:
     _occ_b1 = _d35_ent_reg[_ares_v4['manifest']['components']['b']['occ_tokens'][0]]
     _occ_c1 = _d35_ent_reg[_ares_v4['manifest']['components']['c']['occ_tokens'][0]]
     assert abs(_occ_b1.transform2.translation.x - 5.0) < 1e-6 and _occ_c1.isGrounded is True
+
+    # --- 35f. Rotated multi-instance sub-assembly must build children while parent is at Identity ---
+    _rot_p35 = {'w': '20 mm', 'h': '10 mm', 'off': '29.75 mm'}
+    _rot_des, _ = _make_d35_design(_rot_p35)
+    _snap_calls35 = []
+    _rot_des.snapshots = _NS(hasPendingSnapshot=True, add=lambda: _snap_calls35.append(1))
+    _parent_xform_during_child_paste = []
+    _orig_add_ex35 = _D35Comp._add_existing_occ
+
+    def _spy_add_existing(self, comp, mat):
+        # Find any occurrence pointing to `self` in root to verify parent is still at Identity during child paste
+        for po in _rot_des.rootComponent._occs:
+            if po.component is self:
+                t = po.transform2.translation
+                _parent_xform_during_child_paste.append((self.name, t.x, t.y, t.z, len(getattr(po.transform2, '_rotations', []))))
+        return _orig_add_ex35(self, comp, mat)
+
+    _D35Comp._add_existing_occ = _spy_add_existing
+    try:
+        _rot_asm = {
+            'name': 'rot_sub_test',
+            'parameters': dict(_rot_p35),
+            'timeline': [],
+            'components': [
+                {
+                    'id': 'xy_guide', 'name': 'XY Guide',
+                    'components': [
+                        {'id': 'block', 'name': 'Carriage', 'timeline': list(_box_tl33)},
+                    ],
+                    'instances': [
+                        {'id': 'b1', 'component': 'block', 'position': ['-off', 0, 0]},
+                        {'id': 'b2', 'component': 'block', 'position': ['off', 0, 0]},
+                    ],
+                },
+            ],
+            'instances': [
+                {'id': 'g1', 'component': 'xy_guide', 'position': ['-45 mm', 0, 0], 'rotate': [{'axis': 'z', 'angle': '90 deg'}]},
+                {'id': 'g2', 'component': 'xy_guide', 'position': [0, '45 mm', '32 mm'], 'rotate': [{'axis': 'x', 'angle': '180 deg'}]},
+            ],
+        }
+        _rres = dsl_mod.execute(_rot_des, _rot_asm, group_name='ROT v1')
+        assert len(_parent_xform_during_child_paste) == 1, _parent_xform_during_child_paste
+        _, _px, _py, _pz, _nrot = _parent_xform_during_child_paste[0]
+        assert (_px, _py, _pz, _nrot) == (0, 0, 0, 0), f'parent sub-assembly was not at Identity during child addExistingComponent: {_parent_xform_during_child_paste}'
+        assert len(_snap_calls35) >= 1, 'expected snapshot capture after deferred sub-assembly placement'
+        _g1_occ, _g2_occ = _rot_des.rootComponent._occs[0], _rot_des.rootComponent._occs[1]
+        assert abs(_g1_occ.transform2.translation.x - (-4.5)) < 1e-6
+        assert abs(_g2_occ.transform2.translation.y - 4.5) < 1e-6 and abs(_g2_occ.transform2.translation.z - 3.2) < 1e-6
+        _b1_occ, _b2_occ = _g1_occ.component._occs[0], _g1_occ.component._occs[1]
+        assert abs(_b1_occ.transform2.translation.x - (-2.975)) < 1e-6
+        assert abs(_b2_occ.transform2.translation.x - 2.975) < 1e-6
+    finally:
+        _D35Comp._add_existing_occ = _orig_add_ex35
+
+    # --- 35g. Bulk parameter restructure falls back cleanly before mutating; parameter loops report progress ---
+    _bulk_old_p = {f'old_p_{i}': f'{i + 1} mm' for i in range(45)}
+    _bulk_old_p.update({'w': '20 mm', 'h': '10 mm'})
+    _bulk_new_p = {f'new_p_{i}': f'{i + 1} mm' for i in range(45)}
+    _bulk_new_p.update({'w': '20 mm', 'h': '10 mm'})
+    _bdes35, _ = _make_d35_design(_bulk_old_p)
+    _bprog = []
+    _bv1_dsl = {'name': 'bulk_p', 'parameters': dict(_bulk_old_p), 'timeline': list(_box_tl33)}
+    _bv1_res = dsl_mod.execute(_bdes35, _bv1_dsl, group_name='BP v1', progress=lambda d, t, lbl: _bprog.append(lbl))
+    assert any('Creating parameters (' in lbl for lbl in _bprog), _bprog
+    _bv1 = {'n': 1, 'dsl': _bv1_dsl, **_bv1_res}
+    _bv2_dsl = {'name': 'bulk_p', 'parameters': dict(_bulk_new_p), 'timeline': list(_box_tl33)}
+    _d35_log['param_edits'].clear()
+    try:
+        dsl_mod.apply_delta(_bdes35, _bv1, _bv2_dsl, group_name='BP v2')
+    except dsl_mod.DeltaFallback as _bdf:
+        assert 'bulk parameter restructure' in str(_bdf)
+        assert _d35_log['param_edits'] == [], 'bulk fallback must happen before mutating parameters'
+    else:
+        raise AssertionError('expected DeltaFallback on bulk parameter restructure')
+
+    # --- 35h. Recursive nested sub-assembly delta + in-place joint limit updates (MiniCNC-Z-Axis scenario) ---
+    _z_p35 = {'w': '20 mm', 'h': '10 mm', 'slide_min': '-25 mm', 'slide_max': '25 mm'}
+    _zdes35, _ = _make_d35_design(_z_p35)
+    _z_asm_v1 = {
+        'name': 'z_axis_rig',
+        'parameters': dict(_z_p35),
+        'timeline': [],
+        'components': [
+            {
+                'id': 'z_guide', 'name': 'Z Guide',
+                'components': [
+                    {'id': 'rail', 'name': 'Rail', 'timeline': list(_box_tl33)},
+                    {'id': 'blk', 'name': 'Block', 'timeline': list(_box_tl33)},
+                ],
+                'instances': [
+                    {'id': 'rail_1', 'component': 'rail'},
+                    {'id': 'blk_1', 'component': 'blk'},
+                ],
+                'joints': [
+                    {'id': 'g_slide', 'name': 'Guide Slider', 'type': 'slider', 'part1': 'blk_1', 'part2': 'rail_1',
+                     'axis': 'x', 'limits': {'min': 'slide_min', 'max': '25 mm', 'rest': '0 mm'}, 'value': '0 mm'},
+                ],
+            },
+            {
+                'id': 'z_drive', 'name': 'Z Drive',
+                'components': [
+                    {'id': 'stepper', 'name': 'Stepper', 'timeline': list(_box_tl33)},
+                    {'id': 'nut', 'name': 'Nut', 'timeline': list(_box_tl33)},
+                ],
+                'instances': [
+                    {'id': 'stepper_1', 'component': 'stepper'},
+                    {'id': 'nut_1', 'component': 'nut'},
+                ],
+                'joints': [
+                    {'id': 'n_slide', 'name': 'Nut Slider', 'type': 'slider', 'part1': 'nut_1', 'part2': 'stepper_1',
+                     'axis': 'z', 'limits': {'min': '-25 mm', 'max': 'slide_max', 'rest': '0 mm'}, 'value': '0 mm'},
+                ],
+            },
+            {
+                'id': 'z_dock', 'name': 'Z Dock',
+                'components': [
+                    {'id': 'carriage', 'name': 'Carriage', 'timeline': list(_box_tl33)},
+                    {'id': 'pogo', 'name': 'Pogo', 'timeline': list(_box_tl33)},
+                ],
+                'instances': [
+                    {'id': 'car_1', 'component': 'carriage'},
+                    {'id': 'pogo_1', 'component': 'pogo'},
+                ],
+                'joints': [
+                    {'id': 'dock_lock', 'name': 'Dock Lock', 'type': 'rigid_group', 'parts': ['car_1', 'pogo_1']},
+                ],
+            },
+        ],
+        'instances': [
+            {'id': 'zg', 'component': 'z_guide'},
+            {'id': 'zd', 'component': 'z_drive'},
+            {'id': 'zk', 'component': 'z_dock'},
+        ],
+        'joints': [
+            {'id': 'top_lock', 'name': 'Top Lock', 'type': 'rigid_group', 'parts': ['zk/car_1', 'zg/blk_1', 'zd/nut_1']},
+        ],
+    }
+    _zres_v1 = dsl_mod.execute(_zdes35, _z_asm_v1, group_name='Z v1')
+    assert 'sub_manifest' in _zres_v1['manifest']['components']['z_dock']
+    _zver = {'n': 1, 'dsl': _z_asm_v1, **_zres_v1}
+
+    # Edit: update slide_min & slide_max (only joint limits!) + append 1 chamfer ONLY to carriage inside z_dock
+    for _k in _d35_log:
+        _d35_log[_k].clear()
+    _z_asm_v2 = copy.deepcopy(_z_asm_v1)
+    _z_asm_v2['parameters']['slide_min'] = '-22 mm'
+    _z_asm_v2['parameters']['slide_max'] = '22 mm'
+    _z_asm_v2['components'][2]['components'][0]['timeline'].append({'op': 'chamfer', 'edges': 'all', 'distance': '1 mm'})
+    _zres_v2 = dsl_mod.apply_delta(_zdes35, _zver, _z_asm_v2, group_name='Z v2')
+    assert _zres_v2['delta']['untouched_components'] == 2, _zres_v2['delta']
+    assert _zres_v2['delta']['rebuilt_components'] == 1, _zres_v2['delta']
+    assert _zres_v2['delta']['rebuilt_joints'] is False, _zres_v2['delta']
+    assert _zres_v2['delta']['in_place_steps'] == 2, _zres_v2['delta']
+    assert _d35_log['deletes'] == [], f'expected 0 deletes, got {_d35_log["deletes"]}'
+    assert [(x[0], x[1]) for x in _d35_log['creates']] == [('Carriage', 'Chamfer')], _d35_log['creates']
+    # Verify live joint limits updated in-place on z_guide and z_drive
+    _zg_comp = _d35_ent_reg[_zres_v2['manifest']['components']['z_guide']['comp_token']]
+    _zd_comp = _d35_ent_reg[_zres_v2['manifest']['components']['z_drive']['comp_token']]
+    assert abs(_zg_comp._abjs[0].jointMotion.slideLimits.minimumValue - (-2.2)) < 1e-6
+    assert abs(_zd_comp._abjs[0].jointMotion.slideLimits.maximumValue - 2.2) < 1e-6
+    # Verify Z Dock top-level timeline group stayed intact with the new Chamfer inside it
+    _z_dock_grp = next((g for g in _zdes35.timeline._groups if g.name == 'Z v2 / Z Dock'), None)
+    assert _z_dock_grp is not None and any(it.entity.kind == 'Chamfer' for it in _z_dock_grp._items)
+
+    # Tier 1 fast-path with ONLY slide_min change -> 0 deletes, 0 builds, live joint limit updated in-place!
+    _zver = {'n': 2, 'dsl': _z_asm_v2, **_zres_v2}
+    for _k in _d35_log:
+        _d35_log[_k].clear()
+    _z_asm_v3 = copy.deepcopy(_z_asm_v2)
+    _z_asm_v3['parameters']['slide_min'] = '-18 mm'
+    _zres_v3 = dsl_mod.apply_delta(_zdes35, _zver, _z_asm_v3, group_name='Z v3')
+    assert _zres_v3['delta']['tier'] == 1 and _zres_v3['delta']['untouched_components'] == 3
+    assert _zres_v3['delta']['in_place_steps'] == 1
+    assert _d35_log['deletes'] == [] and _d35_log['creates'] == []
+    assert abs(_zg_comp._abjs[0].jointMotion.slideLimits.minimumValue - (-1.8)) < 1e-6
 finally:
     dsl_mod.materials.apply_finish = _saved_mat35
     for _k, _v in _saved_adsk35.items():

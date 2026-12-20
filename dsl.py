@@ -466,6 +466,42 @@ def _has_includes(node):
     return False
 
 
+def _prefix_shape_ids(node, prefix):
+    """Prefix shape step IDs (and same-timeline references to them) inside an included node
+    so multiple includes of the same file or shape ID never collide during `expand_shapes()`."""
+    if not isinstance(node, dict) or not prefix:
+        return node
+    out = dict(node)
+    tl = node.get('timeline')
+    if isinstance(tl, list) and any(isinstance(s, dict) and shapes.get_shape(s.get('op')) is not None and s.get('id') for s in tl):
+        id_map = {}
+        new_tl = []
+        for s in tl:
+            if not isinstance(s, dict):
+                new_tl.append(s)
+                continue
+            s2 = dict(s)
+            if shapes.get_shape(s2.get('op')) is not None and isinstance(s2.get('id'), str) and s2['id']:
+                old_id = s2['id']
+                new_id = f'{prefix}_{old_id}'
+                id_map[old_id] = new_id
+                s2['id'] = new_id
+            elif id_map:
+                for k, v in list(s2.items()):
+                    if k in ('op', 'id'):
+                        continue
+                    if isinstance(v, str) and v in id_map:
+                        s2[k] = id_map[v]
+                    elif isinstance(v, list):
+                        s2[k] = [id_map.get(x, x) if isinstance(x, str) else x for x in v]
+            new_tl.append(s2)
+        out['timeline'] = new_tl
+    comps = node.get('components')
+    if isinstance(comps, list):
+        out['components'] = [_prefix_shape_ids(c, prefix) if isinstance(c, dict) else c for c in comps]
+    return out
+
+
 def resolve_includes(d, base_dir=None, _stack=(), _depth=0):
     """Resolve all `"include": "path/to/sub.json"` component entries into a self-contained DSL dict.
 
@@ -561,6 +597,7 @@ def resolve_includes(d, base_dir=None, _stack=(), _depth=0):
             prefix = unique_prefix(cid, child_params)
             param_map = {pk: f'{prefix}_{pk}' for pk in child_params}
             child_mapped = _remap_parameters(child, param_map) if param_map else child
+            child_mapped = _prefix_shape_ids(child_mapped, prefix)
 
             namespaced = dict(child_mapped.get('parameters') or {})
             if overrides:
@@ -1106,24 +1143,62 @@ def _placement_matrix(inst, length, angle):
     return m
 
 
-def _add_occurrences(parent, components, instances, placement):
+def _capture_snapshot(design):
+    """Commit any pending occurrence position change so Fusion doesn't leave a Capture Position prompt."""
+    if design is None:
+        return
+    try:
+        snaps = getattr(design, 'snapshots', None)
+        if snaps is not None and getattr(snaps, 'hasPendingSnapshot', False):
+            snaps.add()
+    except Exception:
+        pass
+
+
+def _set_occ_transform(occ, mat):
+    try:
+        occ.transform2 = mat
+    except Exception:
+        occ.transform = mat
+
+
+def _matrix_differs(a, b, tol=1e-5):
+    try:
+        aa, bb = a.asArray(), b.asArray()
+        if len(aa) == 16 and len(bb) == 16:
+            return any(abs(x - y) > tol for x, y in zip(aa, bb))
+    except Exception:
+        pass
+    return False
+
+
+def _add_occurrences(parent, components, instances, placement, design=None):
     """One occurrence per instance in `parent` (a component with no instances gets one where it
     was modeled). Copies share their component, so editing it changes them all.
     Returns ([(component spec, Component)] in the order of `components`, [occurrences])."""
     made, occs = [], []
+    corrected = False
     for c in components:
         insts = [x for x in instances if x['component'] == c['id']] or [{}]
         comp = None
         for inst in insts:
+            m = placement(inst)
             if comp is None:
-                occ = parent.occurrences.addNewComponent(placement(inst))
+                occ = parent.occurrences.addNewComponent(m)
                 comp = occ.component
                 try:
                     comp.name = c.get('name') or c['id']
                 except Exception:
                     pass
             else:
-                occ = parent.occurrences.addExistingComponent(comp, placement(inst))
+                occ = parent.occurrences.addExistingComponent(comp, m)
+                try:
+                    actual = getattr(occ, 'transform2', None) or getattr(occ, 'transform', None)
+                    if actual is not None and _matrix_differs(actual, m):
+                        _set_occ_transform(occ, m)
+                        corrected = True
+                except Exception:
+                    pass
             occs.append(occ)
             if inst.get('id'):
                 try:
@@ -1136,7 +1211,86 @@ def _add_occurrences(parent, components, instances, placement):
                 except Exception:
                     pass
         made.append((c, comp))
+    if corrected:
+        _capture_snapshot(design)
     return made, occs
+
+
+def _place_component_start(parent, comp_spec, instances, placement, cm, rad, design=None):
+    """Create occurrence(s) for `comp_spec`.
+
+    For sub-assemblies (`'components' in comp_spec`) whose first instance is rotated/translated or
+    that have multiple instances, create only the first occurrence at Identity first so all nested
+    children and `addExistingComponent` calls build in an unrotated parent frame (avoiding Fusion
+    360's `(I - R_p) * p1` CopyPaste shift inside rotated sub-assemblies). Call
+    `_place_component_finish` right after populating the sub-assembly.
+    """
+    c_insts = [x for x in instances if x['component'] == comp_spec['id']] or [{}]
+    defer = False
+    has_xform0 = False
+    if 'components' in comp_spec:
+        turns, pos = _placement(c_insts[0], cm, rad)
+        has_xform0 = bool(turns) or any(abs(v) > 1e-9 for v in pos)
+        defer = has_xform0 or len(c_insts) > 1
+    if not defer:
+        made_one, new_occs = _add_occurrences(parent, [comp_spec], instances, placement, design=design)
+        return made_one[0][1], new_occs, None
+    import adsk.core
+    first_occ = parent.occurrences.addNewComponent(adsk.core.Matrix3D.create())
+    comp_k = first_occ.component
+    try:
+        comp_k.name = comp_spec.get('name') or comp_spec['id']
+    except Exception:
+        pass
+    if c_insts[0].get('id'):
+        try:
+            first_occ.name = c_insts[0]['id']
+        except Exception:
+            pass
+    return comp_k, [first_occ], (c_insts, has_xform0)
+
+
+def _place_component_finish(design, parent, comp_k, occs_so_far, placement, deferred):
+    """Complete deferred sub-assembly placement (extra instances, first-occurrence transform, snapshot)."""
+    if not deferred:
+        return occs_so_far
+    c_insts, has_xform0 = deferred
+    first_occ = occs_so_far[0]
+    all_occs = [first_occ]
+    corrected = False
+    # Create additional instances while first_occ is still at Identity (p1 = 0, R1 = I)
+    for inst in c_insts[1:]:
+        m = placement(inst)
+        occ = parent.occurrences.addExistingComponent(comp_k, m)
+        try:
+            actual = getattr(occ, 'transform2', None) or getattr(occ, 'transform', None)
+            if actual is not None and _matrix_differs(actual, m):
+                _set_occ_transform(occ, m)
+                corrected = True
+        except Exception:
+            pass
+        if inst.get('id'):
+            try:
+                occ.name = inst['id']
+            except Exception:
+                pass
+        if inst.get('grounded'):
+            try:
+                occ.isGrounded = True
+            except Exception:
+                pass
+        all_occs.append(occ)
+    if has_xform0:
+        _set_occ_transform(first_occ, placement(c_insts[0]))
+        corrected = True
+    if c_insts[0].get('grounded'):
+        try:
+            first_occ.isGrounded = True
+        except Exception:
+            pass
+    if corrected:
+        _capture_snapshot(design)
+    return all_occs
 
 
 def _resolve_joint_occ(ref, occ_map):
@@ -1161,18 +1315,24 @@ def _resolve_joint_occ(ref, occ_map):
 
 
 def _apply_joint_limits(limits_obj, spec, eval_fn):
-    """Apply optional {min, max, rest} to a Fusion JointLimits object."""
-    if not spec or limits_obj is None:
+    """Apply optional {min, max, rest} to a Fusion JointLimits object (disabling omitted limits on update)."""
+    if limits_obj is None:
         return
-    if 'min' in spec:
-        limits_obj.isMinimumValueEnabled = True
-        limits_obj.minimumValue = eval_fn(spec['min'])
-    if 'max' in spec:
-        limits_obj.isMaximumValueEnabled = True
-        limits_obj.maximumValue = eval_fn(spec['max'])
-    if 'rest' in spec:
-        limits_obj.isRestValueEnabled = True
-        limits_obj.restValue = eval_fn(spec['rest'])
+    spec = spec or {}
+    for key, en_attr, val_attr in (
+        ('min', 'isMinimumValueEnabled', 'minimumValue'),
+        ('max', 'isMaximumValueEnabled', 'maximumValue'),
+        ('rest', 'isRestValueEnabled', 'restValue'),
+    ):
+        if key in spec:
+            setattr(limits_obj, en_attr, True)
+            setattr(limits_obj, val_attr, eval_fn(spec[key]))
+        else:
+            try:
+                if getattr(limits_obj, en_attr, False):
+                    setattr(limits_obj, en_attr, False)
+            except Exception:
+                pass
 
 
 def _build_joints(parent_comp, joints_list, occ_map, label_prefix, done, total, report,
@@ -1269,7 +1429,7 @@ def _delete_group_contents(design, g):
     return True
 
 
-def delete_version(design, group_name, param_names=(), occurrences=(), synced_tokens=()):
+def delete_version(design, group_name, param_names=(), occurrences=(), synced_tokens=(), progress=None):
     """Remove a previous build: its timeline groups (with contents), the component occurrences it
     placed (by entity token; deleting the group usually removes them already) and its user parameters.
 
@@ -1277,6 +1437,7 @@ def delete_version(design, group_name, param_names=(), occurrences=(), synced_to
     Returns 'deleted', 'suppressed' (Fusion wouldn't delete it, so it is switched off
     instead) or False when the group no longer exists. Raises ReplaceError if neither works.
     """
+    report = progress or (lambda done, total, label: None)
     for token in reversed(list(synced_tokens or ())):
         ent = _find_entity(design, token)
         try:
@@ -1292,13 +1453,15 @@ def delete_version(design, group_name, param_names=(), occurrences=(), synced_to
         except Exception:
             pass
         found = 'deleted'
-        for g in reversed(groups):
+        n_grp = len(groups)
+        for gi, g in enumerate(reversed(groups)):
             try:
                 if not getattr(g, 'isValid', True):
                     continue
                 g_name = g.name
             except Exception:
                 continue
+            report(gi, max(1, n_grp), f'Removing {g_name} ({gi + 1}/{n_grp})')
             if not _delete_group_contents(design, g):
                 still = next((x for x in find_groups(design, group_name)
                               if getattr(x, 'name', None) == g_name), None)
@@ -1317,16 +1480,21 @@ def delete_version(design, group_name, param_names=(), occurrences=(), synced_to
             pass
     # Delete dependents before the parameters they reference (Fusion refuses deleteMe while referenced).
     pending = list(reversed(list(param_names)))
+    total_p = len(pending)
+    deleted_p = 0
     for _ in range(max(1, len(pending))):
         still = []
         removed_any = False
-        for name in pending:
+        for pi, name in enumerate(pending):
+            if total_p > 10 and (pi == 0 or pi % 15 == 0):
+                report(deleted_p, max(1, total_p), f'Removing parameters ({deleted_p}/{total_p})')
             try:
                 p = design.userParameters.itemByName(name)
                 if not p:
                     continue
                 if p.deleteMe():
                     removed_any = True
+                    deleted_p += 1
                 else:
                     still.append(name)
             except Exception:
@@ -1727,10 +1895,14 @@ def execute(design, d, group_name='VibeShaper', comp=None, progress=None, base_d
     start = tl.markerPosition
     total = count_steps(d)
     report = progress or (lambda done, total, label: None)
-    report(0, total, 'Creating parameters')
-
-    for name, expr in d.get('parameters', {}).items():
-        _upsert_user_param(design, name, expr, ex, angle_ex, um)
+    param_items = list(d.get('parameters', {}).items())
+    if param_items:
+        for p_i, (name, expr) in enumerate(param_items):
+            if p_i == 0 or p_i % 5 == 0 or p_i == len(param_items) - 1:
+                report(0, total, f'Creating parameters ({p_i + 1}/{len(param_items)})')
+            _upsert_user_param(design, name, expr, ex, angle_ex, um)
+    else:
+        report(0, total, 'Creating parameters')
 
     has_components = 'components' in d
     occs = []
@@ -1768,19 +1940,19 @@ def execute(design, d, group_name='VibeShaper', comp=None, progress=None, base_d
                            for t, c in zip(raw_titles, comps)]
             insts = container.get('instances', [])
             occ_map = {}
+            level_manifest = {'components': {}, 'joint_tokens': []}
             for k, (c, title) in enumerate(zip(comps, comp_titles)):
                 full_title = f'{title_prefix} / {title}' if title_prefix else title
                 report(cur_done, total, f'Placing {full_title}')
                 u_start = tl.markerPosition
                 try:
-                    made_one, new_occs = _add_occurrences(parent_comp, [c], insts, placement)
+                    comp_k, new_occs, deferred_place = _place_component_start(
+                        parent_comp, c, insts, placement, cm, rad, design=design,
+                    )
                 except RuntimeError as e:
                     if 'only contain one component' in str(e):
                         raise ComponentsNotAllowed(str(e)) from e
                     raise
-                if is_top:
-                    occs.extend(new_occs)
-                comp_k = made_one[0][1]
                 c_tl = c.get('timeline') or []
                 styled, c_recs = [], []
                 if c_tl:
@@ -1793,12 +1965,17 @@ def execute(design, d, group_name='VibeShaper', comp=None, progress=None, base_d
                     unstyled = [b for b in _comp_bodies(comp_k) if not any(b == sb for sb in styled)]
                     materials.apply_finish(design, comp=comp_k, bodies=unstyled, material=c.get('material'))
                 if 'components' in c:
-                    sub_occ_map, cur_done = _build_assembly(
+                    sub_occ_map, cur_done, child_sub_manifest = _build_assembly(
                         comp_k, c, f'{label_prefix}components[{k}].', cur_done,
                         is_top=False, title_prefix=full_title,
                     )
                 else:
-                    sub_occ_map = {}
+                    sub_occ_map, child_sub_manifest = {}, None
+                new_occs = _place_component_finish(
+                    design, parent_comp, comp_k, new_occs, placement, deferred_place,
+                )
+                if is_top:
+                    occs.extend(new_occs)
                 c_insts = [x for x in insts if x['component'] == c['id']] or [{}]
                 for inst_spec, occ_obj in zip(c_insts, new_occs):
                     eff_color = inst_spec.get('color') if inst_spec.get('color') is not None else c.get('color')
@@ -1811,18 +1988,21 @@ def execute(design, d, group_name='VibeShaper', comp=None, progress=None, base_d
                         occ_map[inst_spec['id']] = (occ_obj, sub_occ_map)
                 if len(c_insts) == 1 and c['id'] not in occ_map:
                     occ_map[c['id']] = (new_occs[0], sub_occ_map)
+                g_title = f'{group_name} / {title}' if is_top else None
                 if is_top:
-                    g_title = f'{group_name} / {title}'
                     ranges.append((u_start, tl.markerPosition - 1, g_title))
-                    manifest['components'][c['id']] = {
-                        'comp_token': _safe_token(comp_k),
-                        'group_name': g_title,
-                        'occ_tokens': [_safe_token(o) for o in new_occs],
-                        'occ_count': len(new_occs),
-                        'steps': c_recs,
-                        'has_sub': 'components' in c,
-                        'sub_occ_tree': _occ_tree_to_tokens(sub_occ_map),
-                    }
+                c_entry = {
+                    'comp_token': _safe_token(comp_k),
+                    'group_name': g_title,
+                    'occ_tokens': [_safe_token(o) for o in new_occs],
+                    'occ_count': len(new_occs),
+                    'steps': c_recs,
+                    'has_sub': 'components' in c,
+                    'sub_occ_tree': _occ_tree_to_tokens(sub_occ_map),
+                }
+                if child_sub_manifest is not None:
+                    c_entry['sub_manifest'] = child_sub_manifest
+                level_manifest['components'][c['id']] = c_entry
 
             j_list = container.get('joints') or []
             if j_list:
@@ -1831,14 +2011,17 @@ def execute(design, d, group_name='VibeShaper', comp=None, progress=None, base_d
                     parent_comp, j_list, occ_map, label_prefix, cur_done, total, report,
                     cm, rad, title_prefix=title_prefix,
                 )
+                j_toks = _timeline_tokens_in_range(tl, j_start, tl.markerPosition)
+                level_manifest['joint_tokens'] = j_toks
                 if is_top:
                     jg_title = f'{group_name} / Joints'
                     ranges.append((j_start, tl.markerPosition - 1, jg_title))
                     manifest['joints_group'] = jg_title
-                    manifest['joint_tokens'] = _timeline_tokens_in_range(tl, j_start, tl.markerPosition)
-            return occ_map, cur_done
+                    manifest['joint_tokens'] = j_toks
+            return occ_map, cur_done, level_manifest
 
-        _, done = _build_assembly(target_comp, d, '', done, is_top=True)
+        _, done, top_sub_m = _build_assembly(target_comp, d, '', done, is_top=True)
+        manifest['components'] = top_sub_m['components']
 
     report(total, total, 'Done')
     feature_count = max(0, tl.markerPosition - start)
@@ -1875,8 +2058,28 @@ def _step_refs_changed(step, changed_params):
     return bool(words & changed_params)
 
 
-def _node_refs_changed(node, changed_params):
-    """True when any nested instance, joint, or step rebuild_refs inside `node` mentions a changed param."""
+def _joint_expr_dirty(j, dirty_params):
+    """Return `(live_dirty, struct_dirty)` for joint spec `j` against `dirty_params`."""
+    if not dirty_params or not isinstance(j, dict):
+        return False, False
+    jp = joints.get_joint(j.get('type'))
+    if jp is None:
+        return False, False
+    live_keys = set(jp.limit_keys) | set(jp.value_keys)
+    struct_keys = [k for k in jp.expr_keys if k not in live_keys]
+    live_d = False
+    if live_keys:
+        lblob = json.dumps([j.get(k) for k in live_keys if k in j])
+        live_d = bool(set(re.findall(r'[A-Za-z_][A-Za-z0-9_]*', lblob)) & dirty_params)
+    struct_d = False
+    if struct_keys:
+        sblob = json.dumps([j.get(k) for k in struct_keys if k in j])
+        struct_d = bool(set(re.findall(r'[A-Za-z_][A-Za-z0-9_]*', sblob)) & dirty_params)
+    return live_d, struct_d
+
+
+def _node_non_joint_refs_changed(node, changed_params):
+    """True when any timeline rebuild_refs or instance position/rotate in `node` (recursively) uses `changed_params`."""
     if not changed_params or not isinstance(node, dict):
         return False
     for s in node.get('timeline') or ():
@@ -1886,15 +2089,106 @@ def _node_refs_changed(node, changed_params):
         blob = json.dumps([inst.get('position'), inst.get('rotate')])
         if set(re.findall(r'[A-Za-z_][A-Za-z0-9_]*', blob)) & changed_params:
             return True
-    j_keys = joints.joint_expr_keys()
-    for j in node.get('joints') or ():
-        blob = json.dumps([j.get(k) for k in j_keys if k in j])
-        if set(re.findall(r'[A-Za-z_][A-Za-z0-9_]*', blob)) & changed_params:
-            return True
     for c in node.get('components') or ():
-        if _node_refs_changed(c, changed_params):
+        if _node_non_joint_refs_changed(c, changed_params):
             return True
     return False
+
+
+def _node_joint_dirty_flags(node, dirty_params):
+    """Return `(any_live_dirty, any_struct_dirty)` across all joints in `node` and nested sub-assemblies."""
+    if not dirty_params or not isinstance(node, dict):
+        return False, False
+    live_any, struct_any = False, False
+    for j in node.get('joints') or ():
+        ld, sd = _joint_expr_dirty(j, dirty_params)
+        live_any |= ld
+        struct_any |= sd
+    for c in node.get('components') or ():
+        ld, sd = _node_joint_dirty_flags(c, dirty_params)
+        live_any |= ld
+        struct_any |= sd
+    return live_any, struct_any
+
+
+def _node_refs_changed(node, changed_params):
+    """True when any nested instance, joint, or step rebuild_refs inside `node` mentions a changed param."""
+    if _node_non_joint_refs_changed(node, changed_params):
+        return True
+    ld, sd = _node_joint_dirty_flags(node, changed_params)
+    return ld or sd
+
+
+def _try_update_joints_in_place(parent_comp, old_joints, new_joints, dirty_params, cm, rad):
+    """Update live `AsBuiltJoint` limits/motion values in-place when no structural joint change occurred.
+
+    Returns `(True, updated_count)` on success, or `(False, 0)` if a rebuild is required.
+    """
+    if len(old_joints) != len(new_joints):
+        return False, 0
+    abjs = getattr(parent_comp, 'asBuiltJoints', None)
+    live_list = [abjs.item(i) for i in range(getattr(abjs, 'count', 0))] if abjs is not None else []
+    by_name = {getattr(j, 'name', ''): j for j in live_list}
+    plan = []
+    for oj, nj in zip(old_joints, new_joints):
+        live_d, struct_d = _joint_expr_dirty(nj, dirty_params)
+        if struct_d:
+            return False, 0
+        if oj == nj and not live_d:
+            continue
+        if oj.get('type') != nj.get('type'):
+            return False, 0
+        jp = joints.get_joint(nj.get('type'))
+        if jp is None or not jp.can_update_live(oj, nj, dirty_params):
+            return False, 0
+        old_name = oj.get('name') or oj.get('id')
+        live_j = by_name.get(old_name)
+        if live_j is None:
+            return False, 0
+        plan.append((jp, nj, live_j))
+    for jp, nj, live_j in plan:
+        if not jp.apply_limits_and_motion(nj, live_j, cm, rad, _apply_joint_limits):
+            return False, 0
+        new_name = nj.get('name') or nj.get('id')
+        if new_name and getattr(live_j, 'name', None) != new_name:
+            try:
+                live_j.name = new_name
+            except Exception:
+                pass
+    return True, len(plan)
+
+
+def _node_only_live_joints_changed(old_node, new_node, dirty_params):
+    """True when `old_node` -> `new_node` differs ONLY in live-updatable joint limits/values (recursively)."""
+    if not isinstance(old_node, dict) or not isinstance(new_node, dict):
+        return False
+    if _node_non_joint_refs_changed(new_node, dirty_params):
+        return False
+    for k in set(old_node) | set(new_node):
+        if k in ('joints', 'components'):
+            continue
+        if old_node.get(k) != new_node.get(k):
+            return False
+    old_j, new_j = list(old_node.get('joints') or ()), list(new_node.get('joints') or ())
+    if len(old_j) != len(new_j):
+        return False
+    for oj, nj in zip(old_j, new_j):
+        live_d, struct_d = _joint_expr_dirty(nj, dirty_params)
+        if struct_d:
+            return False
+        if oj != nj or live_d:
+            if oj.get('type') != nj.get('type'):
+                return False
+            jp = joints.get_joint(nj.get('type'))
+            if jp is None or not jp.can_update_live(oj, nj, dirty_params):
+                return False
+    old_cs, new_cs = list(old_node.get('components') or ()), list(new_node.get('components') or ())
+    if len(old_cs) != len(new_cs):
+        return False
+    for oc, nc in zip(old_cs, new_cs):
+        if not _node_only_live_joints_changed(oc, nc, dirty_params):
+            return False
+    return True
 
 
 def _rename_group(design, old_gname, new_gname):
@@ -2078,14 +2372,28 @@ def apply_delta(design, prev_version, d, group_name='VibeShaper', comp=None, pro
                     if ptok and _find_entity(design, ptok) is None:
                         raise DeltaFallback(f'tracked feature in {cid!r} was deleted manually')
 
-    # Phase 2: Upsert new / changed user parameters in-place
-    report(0, max(1, len(changed_params)), 'Updating parameters')
-    for name, expr in new_params.items():
-        if name not in old_params or old_params[name] != expr:
+    # Bulk parameter restructure check: adding/replacing dozens of parameters on top of a huge live
+    # timeline triggers per-parameter Fusion recomputes and is much slower than delete + clean rebuild.
+    added_params = [k for k in new_params if k not in old_params]
+    if len(added_params) > 40 and len(removed_params) > 40:
+        raise DeltaFallback(
+            f'bulk parameter restructure ({len(added_params)} added, {len(removed_params)} removed); '
+            'full rebuild is faster'
+        )
+
+    # Phase 2: Upsert new / changed user parameters in-place (with live progress & Stop check)
+    upsert_items = [(name, expr) for name, expr in new_params.items()
+                    if name not in old_params or old_params[name] != expr]
+    if upsert_items:
+        n_up = len(upsert_items)
+        for p_i, (name, expr) in enumerate(upsert_items):
+            report(p_i, n_up, f'Updating parameters ({p_i + 1}/{n_up}): {name}')
             _upsert_user_param(design, name, expr, ex, angle_ex, um)
 
-    # Phase 3: Tier 1 Fast Path (parameters and/or top-level finish only)
+    # Phase 3: Tier 1 Fast Path (parameters, live joint limits/values, and/or top-level finish only)
+    tier1_j_live_dirty, tier1_j_struct_dirty = _node_joint_dirty_flags(new_mapped, dirty_params)
     if (not placement_dirty
+            and not tier1_j_struct_dirty
             and old_tl == new_tl
             and (old_mapped.get('components') or []) == new_comps_list
             and (old_mapped.get('instances') or []) == (new_mapped.get('instances') or [])
@@ -2097,39 +2405,64 @@ def apply_delta(design, prev_version, d, group_name='VibeShaper', comp=None, pro
                     design, comp=comp, bodies=_comp_bodies(target_comp),
                     material=new_mapped.get('material'), color=new_mapped.get('color'),
                 )
-        new_manifest = json.loads(json.dumps(old_manifest))
-        if old_group_name and group_name and old_group_name != group_name:
-            if not has_components:
-                _rename_group(design, old_group_name, group_name)
-            else:
-                _rename_group(design, f'{old_group_name} / Root', f'{group_name} / Root')
-                for cid, cm_rec in new_manifest.get('components', {}).items():
-                    old_g = cm_rec.get('group_name')
-                    if old_g and old_g.startswith(f'{old_group_name} / '):
-                        ng = group_name + old_g[len(old_group_name):]
-                        _rename_group(design, old_g, ng)
-                        cm_rec['group_name'] = ng
-                old_jg = new_manifest.get('joints_group')
-                if old_jg and old_jg.startswith(f'{old_group_name} / '):
-                    njg = group_name + old_jg[len(old_group_name):]
-                    _rename_group(design, old_jg, njg)
-                    new_manifest['joints_group'] = njg
-        _delete_user_params(design, removed_params)
-        stats['untouched_components'] = len(new_comps_list)
-        report(1, 1, 'Done')
-        return {
-            'group_name': group_name if old_group_name else None,
-            'param_map': new_pmap,
-            'feature_count': prev_version.get('feature_count', 0),
-            'occurrences': list(prev_version.get('occurrences') or []),
-            'manifest': new_manifest,
-            'delta': stats,
-        }
+        if tier1_j_live_dirty and has_components:
+            def _sync_tier1_joints(parent_c, container, cm_map):
+                ok_j, n_j = _try_update_joints_in_place(
+                    parent_c, list(container.get('joints') or ()), list(container.get('joints') or ()),
+                    dirty_params, cm, rad,
+                )
+                if not ok_j:
+                    return False
+                stats['in_place_steps'] += n_j
+                for c_sub in container.get('components') or ():
+                    if 'components' not in c_sub:
+                        continue
+                    c_rec = (cm_map or {}).get(c_sub['id']) or {}
+                    comp_s = _find_entity(design, c_rec.get('comp_token')) if c_rec.get('comp_token') else None
+                    if comp_s is None:
+                        continue
+                    sub_m = c_rec.get('sub_manifest') or {}
+                    if not _sync_tier1_joints(comp_s, c_sub, sub_m.get('components')):
+                        return False
+                return True
+            if not _sync_tier1_joints(target_comp, new_mapped, old_comp_manifests):
+                # Fall through to Phase 5 if any live joint couldn't be updated in-place
+                tier1_j_struct_dirty = True
+        if not tier1_j_struct_dirty:
+            new_manifest = json.loads(json.dumps(old_manifest))
+            if old_group_name and group_name and old_group_name != group_name:
+                if not has_components:
+                    _rename_group(design, old_group_name, group_name)
+                else:
+                    _rename_group(design, f'{old_group_name} / Root', f'{group_name} / Root')
+                    for cid, cm_rec in new_manifest.get('components', {}).items():
+                        old_g = cm_rec.get('group_name')
+                        if old_g and old_g.startswith(f'{old_group_name} / '):
+                            ng = group_name + old_g[len(old_group_name):]
+                            _rename_group(design, old_g, ng)
+                            cm_rec['group_name'] = ng
+                    old_jg = new_manifest.get('joints_group')
+                    if old_jg and old_jg.startswith(f'{old_group_name} / '):
+                        njg = group_name + old_jg[len(old_group_name):]
+                        _rename_group(design, old_jg, njg)
+                        new_manifest['joints_group'] = njg
+            _delete_user_params(design, removed_params)
+            stats['untouched_components'] = len(new_comps_list)
+            report(1, 1, 'Done')
+            return {
+                'group_name': group_name if old_group_name else None,
+                'param_map': new_pmap,
+                'feature_count': prev_version.get('feature_count', 0),
+                'occurrences': list(prev_version.get('occurrences') or []),
+                'manifest': new_manifest,
+                'delta': stats,
+            }
 
     # Helper for Tier 3 timeline delta (shared by root timeline and modified leaf components)
     any_tl_rolled = [False]
 
-    def _delta_timeline(unit_root, label, old_steps, new_steps, old_recs, old_gname, new_gname, prefix=None):
+    def _delta_timeline(unit_root, label, old_steps, new_steps, old_recs, old_gname, new_gname,
+                        prefix=None, slot_ctx=None):
         if len(old_recs) != len(old_steps):
             raise DeltaFallback(f'{label}: step manifest mismatch')
         sk_map, feat_map = {}, {}
@@ -2209,6 +2542,8 @@ def apply_delta(design, prev_version, d, group_name='VibeShaper', comp=None, pro
             insert_pos = (max(kept_idxs) + 1) if kept_idxs else None
         else:
             insert_pos = None
+        if insert_pos is None and slot_ctx is not None:
+            insert_pos = max(0, getattr(tl, 'count', 0) - slot_ctx['after'])
 
         _delete_tokens_checked(design, tail_tokens)
         stats['deleted_steps'] += len(old_steps) - k
@@ -2242,7 +2577,7 @@ def apply_delta(design, prev_version, d, group_name='VibeShaper', comp=None, pro
                     pass
         final_recs = kept_recs + suffix_recs
         u_start = g_start if g_start is not None else b_start
-        if u_start is not None and new_end >= u_start and (final_recs or g_start is not None):
+        if new_gname and u_start is not None and new_end >= u_start and (final_recs or g_start is not None):
             _add_timeline_group(tl, u_start, new_end, new_gname)
         return final_recs, styled, True
 
@@ -2266,7 +2601,7 @@ def apply_delta(design, prev_version, d, group_name='VibeShaper', comp=None, pro
                     material=new_mapped.get('material'), color=new_mapped.get('color'),
                 )
 
-    # Phase 5: Tier 2 Assembly Delta (per-component + instances + joints)
+    # Phase 5: Recursive Tier 2 + Tier 3 Assembly Delta (per-component + nested sub-assemblies + instances + joints)
     final_occ_tokens = []
     if has_components:
         def placement(inst):
@@ -2278,14 +2613,16 @@ def apply_delta(design, prev_version, d, group_name='VibeShaper', comp=None, pro
             c_titles = [f"{t} ({c['id']})" if raw_t.count(t) > 1 else t for t, c in zip(raw_t, comps)]
             insts = container.get('instances', [])
             omap = {}
+            sub_m = {'components': {}, 'joint_tokens': []}
             for k, (c, title) in enumerate(zip(comps, c_titles)):
                 full_title = f'{title_prefix} / {title}'
-                made_one, new_occs = _add_occurrences(parent_comp, [c], insts, placement)
-                comp_k = made_one[0][1]
+                comp_k, new_occs, deferred_place = _place_component_start(
+                    parent_comp, c, insts, placement, cm, rad, design=design,
+                )
                 c_tl = c.get('timeline') or []
-                styled = []
+                styled, c_recs = [], []
                 if c_tl:
-                    _, styled, _ = _run_timeline_unit(
+                    _, styled, c_recs = _run_timeline_unit(
                         design, tl, comp_k, f'{label_prefix}components[{k}].timeline', c_tl,
                         0, len(c_tl), report, new_params, um, ex, cm, angle_ex, eval_count, ops, world,
                         prefix=full_title,
@@ -2294,9 +2631,12 @@ def apply_delta(design, prev_version, d, group_name='VibeShaper', comp=None, pro
                 if c.get('material'):
                     unstyled = [b for b in _comp_bodies(comp_k) if not any(b == sb for sb in styled)]
                     materials.apply_finish(design, comp=comp_k, bodies=unstyled, material=c.get('material'))
-                sub_omap = (
-                    _build_sub_recursive(comp_k, c, f'{label_prefix}components[{k}].', full_title)
-                    if 'components' in c else {}
+                if 'components' in c:
+                    sub_omap, child_sub_m = _build_sub_recursive(comp_k, c, f'{label_prefix}components[{k}].', full_title)
+                else:
+                    sub_omap, child_sub_m = {}, None
+                new_occs = _place_component_finish(
+                    design, parent_comp, comp_k, new_occs, placement, deferred_place,
                 )
                 c_insts = [x for x in insts if x['component'] == c['id']] or [{}]
                 for inst_spec, occ_obj in zip(c_insts, new_occs):
@@ -2308,293 +2648,513 @@ def apply_delta(design, prev_version, d, group_name='VibeShaper', comp=None, pro
                         omap[inst_spec['id']] = (occ_obj, sub_omap)
                 if len(c_insts) == 1 and c['id'] not in omap:
                     omap[c['id']] = (new_occs[0], sub_omap)
+                c_entry = {
+                    'comp_token': _safe_token(comp_k),
+                    'group_name': None,
+                    'occ_tokens': [_safe_token(o) for o in new_occs],
+                    'occ_count': len(new_occs),
+                    'steps': c_recs,
+                    'has_sub': 'components' in c,
+                    'sub_occ_tree': _occ_tree_to_tokens(sub_omap),
+                }
+                if child_sub_m is not None:
+                    c_entry['sub_manifest'] = child_sub_m
+                sub_m['components'][c['id']] = c_entry
             if container.get('joints'):
+                j_start = tl.markerPosition
                 _build_joints(
                     parent_comp, container['joints'], omap, label_prefix, 0, len(container['joints']),
                     report, cm, rad, title_prefix=title_prefix,
                 )
                 stats['built_steps'] += len(container['joints'])
-            return omap
+                sub_m['joint_tokens'] = _timeline_tokens_in_range(tl, j_start, tl.markerPosition)
+            return omap, sub_m
 
-        def _delete_top_comp(cid):
-            cm_rec = old_comp_manifests.get(cid) or {}
+        def _delete_comp_rec(parent_c, cm_rec):
+            """Delete a component (top-level grouped or nested ungrouped) and all its children."""
+            cm_rec = cm_rec or {}
             g_old = _find_group_exact(design, cm_rec.get('group_name'))
             if g_old is not None:
                 if not _delete_group_contents(design, g_old):
                     raise DeltaFallback(f'could not remove component group {cm_rec.get("group_name")!r}')
+            else:
+                sub_m = cm_rec.get('sub_manifest') or {}
+                if sub_m.get('joint_tokens'):
+                    _delete_tokens_checked(design, sub_m['joint_tokens'])
+                comp_old = _find_entity(design, cm_rec.get('comp_token'))
+                for sub_rec in reversed(list((sub_m.get('components') or {}).values())):
+                    if comp_old is not None:
+                        _delete_comp_rec(comp_old, sub_rec)
+                step_toks = [tok for srec in (cm_rec.get('steps') or ()) for tok in (srec.get('tokens') or ())]
+                if step_toks:
+                    _delete_tokens_checked(design, step_toks)
             comp_old = _find_entity(design, cm_rec.get('comp_token'))
-            for occ_rem in reversed(_resolve_live_occs(design, target_comp, comp_old, cm_rec.get('occ_tokens'))):
+            for occ_rem in reversed(_resolve_live_occs(design, parent_c, comp_old, cm_rec.get('occ_tokens'))):
                 if occ_rem is not None and getattr(occ_rem, 'isValid', True):
                     try:
                         occ_rem.deleteMe()
                     except Exception:
                         pass
 
-        new_ids = {c['id'] for c in new_comps_list}
-        joints_dirty = False
+        def _apply_live_joints_recursive(parent_c, old_node, new_node, omap):
+            """Recursively apply in-place live joint limit/motion updates across an untouched sub-assembly."""
+            ok_j, n_j = _try_update_joints_in_place(
+                parent_c, list(old_node.get('joints') or ()), list(new_node.get('joints') or ()),
+                dirty_params, cm, rad,
+            )
+            if not ok_j:
+                return False, 0
+            total_u = n_j
+            old_c_map = {x['id']: x for x in old_node.get('components') or ()}
+            for c_sub in new_node.get('components') or ():
+                if 'components' not in c_sub:
+                    continue
+                cid_s = c_sub['id']
+                old_cs = old_c_map.get(cid_s)
+                if old_cs is None:
+                    return False, 0
+                entry = omap.get(cid_s)
+                if entry is None:
+                    for inst_s in new_node.get('instances') or ():
+                        if inst_s.get('component') == cid_s and inst_s.get('id') in omap:
+                            entry = omap[inst_s['id']]
+                            break
+                if entry is None:
+                    return False, 0
+                occ_s, child_omap = entry
+                comp_s = getattr(occ_s, 'component', None)
+                if comp_s is None:
+                    return False, 0
+                sub_ok, sub_n = _apply_live_joints_recursive(comp_s, old_cs, c_sub, child_omap)
+                if not sub_ok:
+                    return False, 0
+                total_u += sub_n
+            return True, total_u
 
-        # Delete removed components first
-        for old_cid in old_comps_map:
-            if old_cid not in new_ids:
-                stats['tier'] = max(stats['tier'], 2)
-                _delete_top_comp(old_cid)
-                stats['deleted_steps'] += count_steps(old_comps_map[old_cid])
-                joints_dirty = True
+        def _with_slot_marker(slot_ctx, fn):
+            """Run `fn()` with `tl.markerPosition` rolled to the end of `slot_ctx`'s slice (if any)."""
+            if slot_ctx is None:
+                return fn()
+            ins = max(0, getattr(tl, 'count', 0) - slot_ctx['after'])
+            rolled = False
+            try:
+                tl.markerPosition = ins
+                rolled = True
+                any_tl_rolled[0] = True
+            except Exception:
+                rolled = False
+            try:
+                return fn()
+            finally:
+                if rolled:
+                    try:
+                        tl.moveToEnd()
+                    except Exception:
+                        pass
 
-        raw_titles = [c.get('name') or c['id'] for c in new_comps_list]
-        comp_titles = [f"{t} ({c['id']})" if raw_titles.count(t) > 1 else t
-                       for t, c in zip(raw_titles, new_comps_list)]
-        old_insts_all = list(old_mapped.get('instances') or ())
-        new_insts_all = list(new_mapped.get('instances') or ())
-        top_occ_map = {}
+        def _delta_assembly(parent_comp, old_container, new_container, old_level_m,
+                            label_prefix='', title_prefix=None, is_top=True, slot_ctx=None):
+            old_c_map = {c['id']: c for c in old_container.get('components') or ()}
+            new_c_list = list(new_container.get('components') or ())
+            old_cm_map = dict((old_level_m or {}).get('components') or {})
+            new_level_m = {'components': {}, 'joint_tokens': []}
+            new_ids = {c['id'] for c in new_c_list}
+            joints_dirty = False
+            struct_changed_for_parent = False
 
-        for k, (c, title) in enumerate(zip(new_comps_list, comp_titles)):
-            cid = c['id']
-            new_gtitle = f'{group_name} / {title}'
-            c_old_insts = [x for x in old_insts_all if x['component'] == cid] or ([{}] if cid in old_comps_map else [])
-            c_new_insts = [x for x in new_insts_all if x['component'] == cid] or [{}]
+            # Delete removed components first
+            for old_cid in old_c_map:
+                if old_cid not in new_ids:
+                    stats['tier'] = max(stats['tier'], 2)
+                    _delete_comp_rec(parent_comp, old_cm_map.get(old_cid))
+                    stats['deleted_steps'] += count_steps(old_c_map[old_cid])
+                    joints_dirty = True
+                    struct_changed_for_parent = True
 
-            if cid not in old_comps_map:
-                # Added top-level component: build only this component!
-                stats['tier'] = max(stats['tier'], 2)
-                stats['rebuilt_components'] += 1
-                joints_dirty = True
-                u_start = tl.markerPosition
-                made_one, new_occs = _add_occurrences(target_comp, [c], new_insts_all, placement)
-                comp_k = made_one[0][1]
-                c_tl = c.get('timeline') or []
-                styled, c_recs = [], []
-                if c_tl:
-                    _, styled, c_recs = _run_timeline_unit(
-                        design, tl, comp_k, f'components[{k}].timeline', c_tl,
-                        0, len(c_tl), report, new_params, um, ex, cm, angle_ex, eval_count, ops, world,
-                        prefix=title,
+            raw_titles = [c.get('name') or c['id'] for c in new_c_list]
+            comp_titles = [f"{t} ({c['id']})" if raw_titles.count(t) > 1 else t
+                           for t, c in zip(raw_titles, new_c_list)]
+            old_insts_all = list(old_container.get('instances') or ())
+            new_insts_all = list(new_container.get('instances') or ())
+            occ_map = {}
+
+            for k, (c, title) in enumerate(zip(new_c_list, comp_titles)):
+                cid = c['id']
+                full_title = f'{title_prefix} / {title}' if title_prefix else title
+                new_gtitle = f'{group_name} / {title}' if is_top else None
+                c_old_insts = [x for x in old_insts_all if x['component'] == cid] or ([{}] if cid in old_c_map else [])
+                c_new_insts = [x for x in new_insts_all if x['component'] == cid] or [{}]
+
+                def _build_fresh_comp(u_title):
+                    u_start = tl.markerPosition
+                    comp_k, new_occs, deferred_place = _place_component_start(
+                        parent_comp, c, new_insts_all, placement, cm, rad, design=design,
                     )
-                    stats['built_steps'] += len(c_tl)
-                if c.get('material'):
-                    unstyled = [b for b in _comp_bodies(comp_k) if not any(b == sb for sb in styled)]
-                    materials.apply_finish(design, comp=comp_k, bodies=unstyled, material=c.get('material'))
-                sub_omap = _build_sub_recursive(comp_k, c, f'components[{k}].', title) if 'components' in c else {}
-                for inst_spec, occ_obj in zip(c_new_insts, new_occs):
-                    eff_color = inst_spec.get('color') if inst_spec.get('color') is not None else c.get('color')
-                    if eff_color is not None:
-                        materials.apply_finish(design, bodies=[], occurrence=occ_obj, color=eff_color,
-                                               material_hint=c.get('material'))
-                    if inst_spec.get('id'):
-                        top_occ_map[inst_spec['id']] = (occ_obj, sub_omap)
-                if len(c_new_insts) == 1 and cid not in top_occ_map:
-                    top_occ_map[cid] = (new_occs[0], sub_omap)
-                _add_timeline_group(tl, u_start, tl.markerPosition - 1, new_gtitle)
-                otoks = [_safe_token(o) for o in new_occs]
-                final_occ_tokens.extend(t for t in otoks if t)
-                new_manifest['components'][cid] = {
-                    'comp_token': _safe_token(comp_k),
-                    'group_name': new_gtitle,
-                    'occ_tokens': otoks,
-                    'occ_count': len(new_occs),
-                    'steps': c_recs,
-                    'has_sub': 'components' in c,
-                    'sub_occ_tree': _occ_tree_to_tokens(sub_omap),
-                }
-                continue
-
-            old_c = old_comps_map[cid]
-            cm_rec = old_comp_manifests[cid]
-            old_gtitle = cm_rec.get('group_name')
-            c_has_sub = 'components' in c
-            old_has_sub = 'components' in old_c
-            c_geom_same = (old_c == c) and not _node_refs_changed(c, dirty_params)
-
-            if c_has_sub != old_has_sub or (c_has_sub and not c_geom_same):
-                # Modified nested sub-assembly: rebuild ONLY this sub-assembly, leave all siblings untouched!
-                stats['tier'] = max(stats['tier'], 2)
-                stats['rebuilt_components'] += 1
-                joints_dirty = True
-                _delete_top_comp(cid)
-                stats['deleted_steps'] += count_steps(old_c)
-                u_start = tl.markerPosition
-                made_one, new_occs = _add_occurrences(target_comp, [c], new_insts_all, placement)
-                comp_k = made_one[0][1]
-                c_tl = c.get('timeline') or []
-                styled, c_recs = [], []
-                if c_tl:
-                    _, styled, c_recs = _run_timeline_unit(
-                        design, tl, comp_k, f'components[{k}].timeline', c_tl,
-                        0, len(c_tl), report, new_params, um, ex, cm, angle_ex, eval_count, ops, world,
-                        prefix=title,
+                    c_tl = c.get('timeline') or []
+                    styled, c_recs = [], []
+                    if c_tl:
+                        _, styled, c_recs = _run_timeline_unit(
+                            design, tl, comp_k, f'{label_prefix}components[{k}].timeline', c_tl,
+                            0, len(c_tl), report, new_params, um, ex, cm, angle_ex, eval_count, ops, world,
+                            prefix=u_title,
+                        )
+                        stats['built_steps'] += len(c_tl)
+                    if c.get('material'):
+                        unstyled = [b for b in _comp_bodies(comp_k) if not any(b == sb for sb in styled)]
+                        materials.apply_finish(design, comp=comp_k, bodies=unstyled, material=c.get('material'))
+                    if 'components' in c:
+                        sub_omap, child_sub_m = _build_sub_recursive(
+                            comp_k, c, f'{label_prefix}components[{k}].', u_title,
+                        )
+                    else:
+                        sub_omap, child_sub_m = {}, None
+                    new_occs = _place_component_finish(
+                        design, parent_comp, comp_k, new_occs, placement, deferred_place,
                     )
-                    stats['built_steps'] += len(c_tl)
-                if c.get('material'):
-                    unstyled = [b for b in _comp_bodies(comp_k) if not any(b == sb for sb in styled)]
-                    materials.apply_finish(design, comp=comp_k, bodies=unstyled, material=c.get('material'))
-                sub_omap = _build_sub_recursive(comp_k, c, f'components[{k}].', title) if c_has_sub else {}
-                for inst_spec, occ_obj in zip(c_new_insts, new_occs):
-                    eff_color = inst_spec.get('color') if inst_spec.get('color') is not None else c.get('color')
-                    if eff_color is not None:
-                        materials.apply_finish(design, bodies=[], occurrence=occ_obj, color=eff_color,
-                                               material_hint=c.get('material'))
-                    if inst_spec.get('id'):
-                        top_occ_map[inst_spec['id']] = (occ_obj, sub_omap)
-                if len(c_new_insts) == 1 and cid not in top_occ_map:
-                    top_occ_map[cid] = (new_occs[0], sub_omap)
-                _add_timeline_group(tl, u_start, tl.markerPosition - 1, new_gtitle)
-                otoks = [_safe_token(o) for o in new_occs]
-                final_occ_tokens.extend(t for t in otoks if t)
-                new_manifest['components'][cid] = {
-                    'comp_token': _safe_token(comp_k),
-                    'group_name': new_gtitle,
-                    'occ_tokens': otoks,
-                    'occ_count': len(new_occs),
-                    'steps': c_recs,
-                    'has_sub': c_has_sub,
-                    'sub_occ_tree': _occ_tree_to_tokens(sub_omap),
-                }
-                continue
+                    for inst_spec, occ_obj in zip(c_new_insts, new_occs):
+                        eff_color = inst_spec.get('color') if inst_spec.get('color') is not None else c.get('color')
+                        if eff_color is not None:
+                            materials.apply_finish(design, bodies=[], occurrence=occ_obj, color=eff_color,
+                                                   material_hint=c.get('material'))
+                        if inst_spec.get('id'):
+                            occ_map[inst_spec['id']] = (occ_obj, sub_omap)
+                    if len(c_new_insts) == 1 and cid not in occ_map:
+                        occ_map[cid] = (new_occs[0], sub_omap)
+                    if is_top:
+                        _add_timeline_group(tl, u_start, tl.markerPosition - 1, new_gtitle)
+                    otoks = [_safe_token(o) for o in new_occs]
+                    if is_top:
+                        final_occ_tokens.extend(t for t in otoks if t)
+                    c_entry = {
+                        'comp_token': _safe_token(comp_k),
+                        'group_name': new_gtitle,
+                        'occ_tokens': otoks,
+                        'occ_count': len(new_occs),
+                        'steps': c_recs,
+                        'has_sub': 'components' in c,
+                        'sub_occ_tree': _occ_tree_to_tokens(sub_omap),
+                    }
+                    if child_sub_m is not None:
+                        c_entry['sub_manifest'] = child_sub_m
+                    new_level_m['components'][cid] = c_entry
 
-            # Surviving component (either unchanged or leaf component whose timeline changed)
-            comp_k = _find_entity(design, cm_rec['comp_token'])
-            live_occs = _resolve_live_occs(design, target_comp, comp_k, cm_rec.get('occ_tokens'))
-            if comp_k is None or any(o is None for o in live_occs):
-                raise DeltaFallback(f'component {cid!r} entities no longer valid')
+                if cid not in old_c_map:
+                    # Added component: build only this component!
+                    stats['tier'] = max(stats['tier'], 2)
+                    if is_top:
+                        stats['rebuilt_components'] += 1
+                    joints_dirty = True
+                    struct_changed_for_parent = True
+                    _with_slot_marker(slot_ctx, lambda: _build_fresh_comp(full_title))
+                    continue
 
-            if c_geom_same:
-                stats['untouched_components'] += 1
-                _rename_group(design, old_gtitle, new_gtitle)
+                old_c = old_c_map[cid]
+                cm_rec = old_cm_map.get(cid)
+                if not cm_rec or not cm_rec.get('comp_token'):
+                    raise DeltaFallback(f'missing manifest for component {cid!r}')
+                old_gtitle = cm_rec.get('group_name')
+                c_has_sub = 'components' in c
+                old_has_sub = 'components' in old_c
+                c_geom_same = (old_c == c) and not _node_refs_changed(c, dirty_params)
+
+                # Resolve surviving component & occurrences before deciding sub-assembly path
+                comp_k = _find_entity(design, cm_rec['comp_token'])
+                live_occs = _resolve_live_occs(design, parent_comp, comp_k, cm_rec.get('occ_tokens'))
+                if comp_k is None or any(o is None for o in live_occs):
+                    raise DeltaFallback(f'component {cid!r} entities no longer valid')
+
+                # Sub-assembly switched to/from leaf, or modified sub-assembly without recursive sub_manifest
+                sub_tree_tokens = cm_rec.get('sub_occ_tree') or {}
+                child_sub_m_out = cm_rec.get('sub_manifest')
                 c_recs = list(cm_rec.get('steps') or [])
                 c_styled = []
                 c_tl_changed = False
-            else:
-                stats['tier'] = max(stats['tier'], 2)
-                stats['rebuilt_components'] += 1
-                c_recs, c_styled, c_tl_changed = _delta_timeline(
-                    comp_k, f'components[{k}].timeline',
-                    old_c.get('timeline') or [], c.get('timeline') or [],
-                    list(cm_rec.get('steps') or []), old_gtitle, new_gtitle, prefix=title,
-                )
-                if c.get('name') != old_c.get('name') and c.get('name'):
-                    try:
-                        comp_k.name = c['name']
-                    except Exception:
-                        pass
-                if c_tl_changed or c.get('material') != old_c.get('material'):
-                    if c.get('material'):
-                        unstyled = [b for b in _comp_bodies(comp_k) if not any(b == sb for sb in c_styled)]
-                        materials.apply_finish(design, comp=comp_k, bodies=unstyled, material=c.get('material'))
+                sub_omap = None
 
-            # Sync instances (position / rotate / grounded / color / count) in-place!
-            if len(c_new_insts) == len(live_occs):
-                cur_occs = live_occs
-            elif len(c_new_insts) > len(live_occs):
-                stats['tier'] = max(stats['tier'], 2)
-                cur_occs = list(live_occs)
-                for extra_inst in c_new_insts[len(live_occs):]:
-                    new_o = target_comp.occurrences.addExistingComponent(comp_k, placement(extra_inst))
-                    if extra_inst.get('id'):
-                        try:
-                            new_o.name = extra_inst['id']
-                        except Exception:
-                            pass
-                    if extra_inst.get('grounded'):
-                        try:
-                            new_o.isGrounded = True
-                        except Exception:
-                            pass
-                    cur_occs.append(new_o)
-                joints_dirty = True
-            else:
-                stats['tier'] = max(stats['tier'], 2)
-                cur_occs = live_occs[:len(c_new_insts)]
-                for o_del in reversed(live_occs[len(c_new_insts):]):
-                    try:
-                        if not o_del.deleteMe():
-                            raise DeltaFallback('Fusion refused to delete extra occurrence')
-                    except DeltaFallback:
-                        raise
-                    except Exception as e:
-                        raise DeltaFallback(f'could not delete extra occurrence: {e}') from e
-                joints_dirty = True
-
-            for idx_i, (inst_spec, occ_obj) in enumerate(zip(c_new_insts, cur_occs)):
-                old_ispec = c_old_insts[idx_i] if idx_i < len(c_old_insts) else {}
-                pos_blob = json.dumps([inst_spec.get('position'), inst_spec.get('rotate')])
-                pos_param_dirty = bool(set(re.findall(r'[A-Za-z_][A-Za-z0-9_]*', pos_blob)) & dirty_params)
-                if (old_ispec.get('position') != inst_spec.get('position')
-                        or old_ispec.get('rotate') != inst_spec.get('rotate')
-                        or pos_param_dirty):
-                    try:
-                        occ_obj.transform2 = placement(inst_spec)
-                    except Exception:
-                        occ_obj.transform = placement(inst_spec)
+                if c_has_sub != old_has_sub:
+                    stats['tier'] = max(stats['tier'], 2)
+                    if is_top:
+                        stats['rebuilt_components'] += 1
                     joints_dirty = True
-                if bool(old_ispec.get('grounded', False)) != bool(inst_spec.get('grounded', False)):
-                    try:
-                        occ_obj.isGrounded = bool(inst_spec.get('grounded', False))
-                    except Exception:
-                        pass
-                if inst_spec.get('id') and old_ispec.get('id') != inst_spec.get('id'):
-                    try:
-                        occ_obj.name = inst_spec['id']
-                    except Exception:
-                        pass
-                old_col = old_ispec.get('color') if old_ispec.get('color') is not None else old_c.get('color')
-                new_col = inst_spec.get('color') if inst_spec.get('color') is not None else c.get('color')
-                if new_col is not None and (c_tl_changed or c.get('material') != old_c.get('material') or new_col != old_col):
-                    materials.apply_finish(design, bodies=[], occurrence=occ_obj, color=new_col,
-                                           material_hint=c.get('material'))
+                    struct_changed_for_parent = True
+                    _delete_comp_rec(parent_comp, cm_rec)
+                    stats['deleted_steps'] += count_steps(old_c)
+                    _with_slot_marker(slot_ctx, lambda: _build_fresh_comp(full_title))
+                    continue
 
-            sub_tree_tokens = cm_rec.get('sub_occ_tree') or {}
-            sub_omap = _tokens_to_occ_tree(design, comp_k, sub_tree_tokens) if sub_tree_tokens else {}
-            for inst_spec, occ_obj in zip(c_new_insts, cur_occs):
-                if inst_spec.get('id'):
-                    top_occ_map[inst_spec['id']] = (occ_obj, sub_omap)
-            if len(c_new_insts) == 1 and cid not in top_occ_map:
-                top_occ_map[cid] = (cur_occs[0], sub_omap)
+                if c_has_sub:
+                    if c_geom_same:
+                        if is_top:
+                            stats['untouched_components'] += 1
+                            _rename_group(design, old_gtitle, new_gtitle)
+                        sub_omap = _tokens_to_occ_tree(design, comp_k, sub_tree_tokens) if sub_tree_tokens else {}
+                    elif _node_only_live_joints_changed(old_c, c, dirty_params):
+                        # Fast Path B: ONLY joint limits/values changed inside this sub-assembly (0 deletes, 0 rebuilds!)
+                        sub_omap = _tokens_to_occ_tree(design, comp_k, sub_tree_tokens) if sub_tree_tokens else {}
+                        ok_lj, n_lj = _apply_live_joints_recursive(comp_k, old_c, c, sub_omap)
+                        if ok_lj:
+                            stats['in_place_steps'] += n_lj
+                            if is_top:
+                                stats['untouched_components'] += 1
+                                _rename_group(design, old_gtitle, new_gtitle)
+                        else:
+                            # Fallback to recursive or full sub-assembly rebuild below
+                            sub_omap = None
+                    if sub_omap is None:
+                        if isinstance(cm_rec.get('sub_manifest'), dict):
+                            # Recursive Path C: delta INSIDE this sub-assembly without deleting untouched children!
+                            stats['tier'] = max(stats['tier'], 2)
+                            if is_top:
+                                stats['rebuilt_components'] += 1
+                            child_slot = slot_ctx
+                            ungrouped_top = False
+                            if is_top and old_gtitle:
+                                old_grp = _find_group_exact(design, old_gtitle)
+                                if old_grp is not None:
+                                    try:
+                                        g_items = [old_grp.item(idx) for idx in range(old_grp.count)]
+                                        old_grp.deleteMe(False)
+                                        g_idxs = [i for i in (_timeline_index(it) for it in g_items) if i >= 0]
+                                        if g_idxs:
+                                            g_start_sub = min(g_idxs)
+                                            g_end_sub = max(g_idxs)
+                                            child_slot = {
+                                                'start': g_start_sub,
+                                                'after': max(0, getattr(tl, 'count', 0) - 1 - g_end_sub),
+                                            }
+                                            ungrouped_top = True
+                                    except Exception:
+                                        pass
+                            if (old_c.get('timeline') or []) != (c.get('timeline') or []) or any(
+                                    _step_refs_changed(s, dirty_params) for s in (c.get('timeline') or ())):
+                                c_recs, c_styled, c_tl_changed = _delta_timeline(
+                                    comp_k, f'{label_prefix}components[{k}].timeline',
+                                    old_c.get('timeline') or [], c.get('timeline') or [],
+                                    list(cm_rec.get('steps') or []), None, None, prefix=full_title, slot_ctx=child_slot,
+                                )
+                            if c.get('name') != old_c.get('name') and c.get('name'):
+                                try:
+                                    comp_k.name = c['name']
+                                except Exception:
+                                    pass
+                            if c_tl_changed or c.get('material') != old_c.get('material'):
+                                if c.get('material'):
+                                    unstyled = [b for b in _comp_bodies(comp_k) if not any(b == sb for sb in c_styled)]
+                                    materials.apply_finish(design, comp=comp_k, bodies=unstyled, material=c.get('material'))
+                            sub_omap, child_sub_m_out, sub_struct_dirty = _delta_assembly(
+                                comp_k, old_c, c, cm_rec['sub_manifest'],
+                                label_prefix=f'{label_prefix}components[{k}].',
+                                title_prefix=full_title, is_top=False, slot_ctx=child_slot,
+                            )
+                            sub_tree_tokens = _occ_tree_to_tokens(sub_omap)
+                            if sub_struct_dirty:
+                                joints_dirty = True
+                                struct_changed_for_parent = True
+                            if ungrouped_top and child_slot is not None:
+                                new_end_sub = getattr(tl, 'count', 0) - 1 - child_slot['after']
+                                if new_end_sub >= child_slot['start']:
+                                    _add_timeline_group(tl, child_slot['start'], new_end_sub, new_gtitle)
+                        else:
+                            # Legacy Path D: no recursive sub_manifest yet -> rebuild ONLY this sub-assembly & record it
+                            stats['tier'] = max(stats['tier'], 2)
+                            if is_top:
+                                stats['rebuilt_components'] += 1
+                            joints_dirty = True
+                            struct_changed_for_parent = True
+                            _delete_comp_rec(parent_comp, cm_rec)
+                            stats['deleted_steps'] += count_steps(old_c)
+                            _with_slot_marker(slot_ctx, lambda: _build_fresh_comp(full_title))
+                            continue
+                else:
+                    # Surviving leaf component (unchanged or Tier 3 timeline delta)
+                    if c_geom_same:
+                        if is_top:
+                            stats['untouched_components'] += 1
+                            _rename_group(design, old_gtitle, new_gtitle)
+                    else:
+                        stats['tier'] = max(stats['tier'], 2)
+                        if is_top:
+                            stats['rebuilt_components'] += 1
+                        c_recs, c_styled, c_tl_changed = _delta_timeline(
+                            comp_k, f'{label_prefix}components[{k}].timeline',
+                            old_c.get('timeline') or [], c.get('timeline') or [],
+                            list(cm_rec.get('steps') or []),
+                            old_gtitle if is_top else None,
+                            new_gtitle if is_top else None,
+                            prefix=full_title, slot_ctx=slot_ctx,
+                        )
+                        if c.get('name') != old_c.get('name') and c.get('name'):
+                            try:
+                                comp_k.name = c['name']
+                            except Exception:
+                                pass
+                        if c_tl_changed or c.get('material') != old_c.get('material'):
+                            if c.get('material'):
+                                unstyled = [b for b in _comp_bodies(comp_k) if not any(b == sb for sb in c_styled)]
+                                materials.apply_finish(design, comp=comp_k, bodies=unstyled, material=c.get('material'))
+                    sub_omap = {}
 
-            otoks = [_safe_token(o) for o in cur_occs]
-            final_occ_tokens.extend(t for t in otoks if t)
-            new_manifest['components'][cid] = {
-                'comp_token': cm_rec['comp_token'],
-                'group_name': new_gtitle,
-                'occ_tokens': otoks,
-                'occ_count': len(cur_occs),
-                'steps': c_recs,
-                'has_sub': c_has_sub,
-                'sub_occ_tree': sub_tree_tokens,
-            }
+                # Sync instances (position / rotate / grounded / color / count) in-place!
+                if len(c_new_insts) == len(live_occs):
+                    cur_occs = live_occs
+                elif len(c_new_insts) > len(live_occs):
+                    stats['tier'] = max(stats['tier'], 2)
+                    cur_occs = list(live_occs)
 
-        # Top-level joints delta
-        old_joints = list(old_mapped.get('joints') or ())
-        new_joints = list(new_mapped.get('joints') or ())
-        j_keys = joints.joint_expr_keys()
-        joints_param_dirty = any(
-            bool(set(re.findall(r'[A-Za-z_][A-Za-z0-9_]*', json.dumps([j.get(k) for k in j_keys if k in j]))) & dirty_params)
-            for j in new_joints
+                    def _add_extra_occs():
+                        for extra_inst in c_new_insts[len(live_occs):]:
+                            m_ex = placement(extra_inst)
+                            new_o = parent_comp.occurrences.addExistingComponent(comp_k, m_ex)
+                            try:
+                                actual_ex = getattr(new_o, 'transform2', None) or getattr(new_o, 'transform', None)
+                                if actual_ex is not None and _matrix_differs(actual_ex, m_ex):
+                                    _set_occ_transform(new_o, m_ex)
+                                    _capture_snapshot(design)
+                            except Exception:
+                                pass
+                            if extra_inst.get('id'):
+                                try:
+                                    new_o.name = extra_inst['id']
+                                except Exception:
+                                    pass
+                            if extra_inst.get('grounded'):
+                                try:
+                                    new_o.isGrounded = True
+                                except Exception:
+                                    pass
+                            cur_occs.append(new_o)
+
+                    _with_slot_marker(slot_ctx, _add_extra_occs)
+                    joints_dirty = True
+                    struct_changed_for_parent = True
+                else:
+                    stats['tier'] = max(stats['tier'], 2)
+                    cur_occs = live_occs[:len(c_new_insts)]
+                    for o_del in reversed(live_occs[len(c_new_insts):]):
+                        try:
+                            if not o_del.deleteMe():
+                                raise DeltaFallback('Fusion refused to delete extra occurrence')
+                        except DeltaFallback:
+                            raise
+                        except Exception as e:
+                            raise DeltaFallback(f'could not delete extra occurrence: {e}') from e
+                    joints_dirty = True
+                    struct_changed_for_parent = True
+
+                for idx_i, (inst_spec, occ_obj) in enumerate(zip(c_new_insts, cur_occs)):
+                    old_ispec = c_old_insts[idx_i] if idx_i < len(c_old_insts) else {}
+                    pos_blob = json.dumps([inst_spec.get('position'), inst_spec.get('rotate')])
+                    pos_param_dirty = bool(set(re.findall(r'[A-Za-z_][A-Za-z0-9_]*', pos_blob)) & dirty_params)
+                    if (old_ispec.get('position') != inst_spec.get('position')
+                            or old_ispec.get('rotate') != inst_spec.get('rotate')
+                            or pos_param_dirty):
+                        _set_occ_transform(occ_obj, placement(inst_spec))
+                        _capture_snapshot(design)
+                        joints_dirty = True
+                        struct_changed_for_parent = True
+                    if bool(old_ispec.get('grounded', False)) != bool(inst_spec.get('grounded', False)):
+                        try:
+                            occ_obj.isGrounded = bool(inst_spec.get('grounded', False))
+                        except Exception:
+                            pass
+                    if inst_spec.get('id') and old_ispec.get('id') != inst_spec.get('id'):
+                        try:
+                            occ_obj.name = inst_spec['id']
+                        except Exception:
+                            pass
+                    old_col = old_ispec.get('color') if old_ispec.get('color') is not None else old_c.get('color')
+                    new_col = inst_spec.get('color') if inst_spec.get('color') is not None else c.get('color')
+                    if new_col is not None and (c_tl_changed or c.get('material') != old_c.get('material') or new_col != old_col):
+                        materials.apply_finish(design, bodies=[], occurrence=occ_obj, color=new_col,
+                                               material_hint=c.get('material'))
+
+                for inst_spec, occ_obj in zip(c_new_insts, cur_occs):
+                    if inst_spec.get('id'):
+                        occ_map[inst_spec['id']] = (occ_obj, sub_omap)
+                if len(c_new_insts) == 1 and cid not in occ_map:
+                    occ_map[cid] = (cur_occs[0], sub_omap)
+
+                otoks = [_safe_token(o) for o in cur_occs]
+                if is_top:
+                    final_occ_tokens.extend(t for t in otoks if t)
+                c_entry = {
+                    'comp_token': cm_rec['comp_token'],
+                    'group_name': new_gtitle,
+                    'occ_tokens': otoks,
+                    'occ_count': len(cur_occs),
+                    'steps': c_recs,
+                    'has_sub': c_has_sub,
+                    'sub_occ_tree': sub_tree_tokens,
+                }
+                if child_sub_m_out is not None:
+                    c_entry['sub_manifest'] = child_sub_m_out
+                new_level_m['components'][cid] = c_entry
+
+            # Joints delta at this assembly level (try in-place limits/motion update before rebuilding!)
+            old_joints = list(old_container.get('joints') or ())
+            new_joints = list(new_container.get('joints') or ())
+            j_live_d, j_struct_d = False, False
+            for nj in new_joints:
+                ld, sd = _joint_expr_dirty(nj, dirty_params)
+                j_live_d |= ld
+                j_struct_d |= sd
+            old_jg_name = old_manifest.get('joints_group') if is_top else None
+            new_jg_name = (f'{group_name} / Joints' if new_joints else None) if is_top else None
+            old_j_toks = list((old_level_m or {}).get('joint_tokens') or ())
+
+            joints_changed = joints_dirty or (old_joints != new_joints) or j_live_d or j_struct_d
+            updated_j_in_place = False
+            if joints_changed and not joints_dirty and not j_struct_d and old_joints:
+                ok_jp, n_jp = _try_update_joints_in_place(parent_comp, old_joints, new_joints, dirty_params, cm, rad)
+                if ok_jp:
+                    stats['in_place_steps'] += n_jp
+                    updated_j_in_place = True
+                    if is_top and old_jg_name and new_jg_name:
+                        _rename_group(design, old_jg_name, new_jg_name)
+                        new_manifest['joints_group'] = new_jg_name
+                        new_manifest['joint_tokens'] = old_j_toks
+                    new_level_m['joint_tokens'] = old_j_toks
+
+            if joints_changed and not updated_j_in_place:
+                if old_joints or new_joints:
+                    stats['tier'] = max(stats['tier'], 2)
+                    if is_top:
+                        stats['rebuilt_joints'] = True
+                if is_top and old_jg_name:
+                    g_j = _find_group_exact(design, old_jg_name)
+                    if g_j is not None:
+                        _delete_group_contents(design, g_j)
+                _delete_tokens_checked(design, old_j_toks)
+                stats['deleted_steps'] += len(old_joints)
+                if new_joints:
+                    def _rebuild_level_joints():
+                        j_start = tl.markerPosition
+                        _build_joints(
+                            parent_comp, new_joints, occ_map, label_prefix, 0, len(new_joints), report, cm, rad,
+                            title_prefix=title_prefix,
+                        )
+                        stats['built_steps'] += len(new_joints)
+                        j_toks = _timeline_tokens_in_range(tl, j_start, tl.markerPosition)
+                        if is_top:
+                            _add_timeline_group(tl, j_start, tl.markerPosition - 1, new_jg_name)
+                            new_manifest['joints_group'] = new_jg_name
+                            new_manifest['joint_tokens'] = j_toks
+                        new_level_m['joint_tokens'] = j_toks
+                    _with_slot_marker(slot_ctx if not is_top else None, _rebuild_level_joints)
+            elif not joints_changed:
+                new_level_m['joint_tokens'] = old_j_toks
+                if is_top and old_jg_name and new_jg_name:
+                    _rename_group(design, old_jg_name, new_jg_name)
+                    new_manifest['joints_group'] = new_jg_name
+                    new_manifest['joint_tokens'] = old_j_toks
+
+            return occ_map, new_level_m, struct_changed_for_parent
+
+        top_occ_map, top_level_m, _ = _delta_assembly(
+            target_comp, old_mapped, new_mapped, old_manifest,
+            label_prefix='', title_prefix=None, is_top=True, slot_ctx=None,
         )
-        old_jg_name = old_manifest.get('joints_group')
-        new_jg_name = f'{group_name} / Joints' if new_joints else None
-        if joints_dirty or old_joints != new_joints or joints_param_dirty:
-            if old_joints or new_joints:
-                stats['tier'] = max(stats['tier'], 2)
-                stats['rebuilt_joints'] = True
-            if old_jg_name:
-                g_j = _find_group_exact(design, old_jg_name)
-                if g_j is not None:
-                    _delete_group_contents(design, g_j)
-            _delete_tokens_checked(design, old_manifest.get('joint_tokens') or ())
-            stats['deleted_steps'] += len(old_joints)
-            if new_joints:
-                j_start = tl.markerPosition
-                _build_joints(
-                    target_comp, new_joints, top_occ_map, '', 0, len(new_joints), report, cm, rad,
-                )
-                stats['built_steps'] += len(new_joints)
-                _add_timeline_group(tl, j_start, tl.markerPosition - 1, new_jg_name)
-                new_manifest['joints_group'] = new_jg_name
-                new_manifest['joint_tokens'] = _timeline_tokens_in_range(tl, j_start, tl.markerPosition)
-        elif old_jg_name and new_jg_name:
-            _rename_group(design, old_jg_name, new_jg_name)
-            new_manifest['joints_group'] = new_jg_name
-            new_manifest['joint_tokens'] = list(old_manifest.get('joint_tokens') or ())
+        new_manifest['components'] = top_level_m['components']
 
         # Rolling the timeline marker backward before existing AsBuiltJoints resets their live motion
         # values to rest in Fusion 360; restore DSL motion values in-place via each joint plugin.

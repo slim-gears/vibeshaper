@@ -4,6 +4,17 @@ All notable changes to VibeShaper (called PromptCAD up to 0.2.0). The format fol
 
 ## [Unreleased]
 
+## [0.12.1]
+
+### Added
+- **Recursive nested sub-assembly delta & in-place live joint updates (`dsl.py`, `joints/`).** `execute()` and `apply_delta()` now record recursive `sub_manifest` trees at every assembly depth, allowing `_delta_assembly()` to update individual nested leaf parts (preserving untouched sibling parts and parent `Joints`) and update `AsBuiltJoint` limits and motion values in-place via `BaseJoint.can_update_live()` / `apply_limits_and_motion()` with zero rebuilds.
+- **Antigravity Marketplace plugin metadata polish.** Updated `plugin.json` with the official `$schema`, `license`, `keywords`, concise Marketplace description, and author attribution, plus Antigravity plugin install instructions in `README.md`.
+
+### Fixed
+- **Rotated sub-assembly repeated-child transform shift (`dsl.py`).** Deferred non-identity / multi-instance sub-assembly placement (`_place_component_start` / `_place_component_finish`) so nested children and `addExistingComponent` calls always build in an Identity parent frame (preventing Fusion 360's `(I - R_p) * p1` CopyPaste shift on `:2`/`:3` occurrences) and capture snapshots cleanly.
+- **Shape step ID collisions across repeated `"include"` files (`dsl.py`).** `resolve_includes()` now prefixes shape step `"id"`s (and same-timeline references to them) via `_prefix_shape_ids()` so including the same file with shape macros multiple times never collides during `expand_shapes()`.
+- **Frozen progress dialog on bulk parameter updates (`dsl.py`, `VibeShaper.py`).** Added live progress and cancellation checks inside `execute()`, `apply_delta()`, and `delete_version()` parameter loops, plus an automatic `DeltaFallback` when `> 40` parameters are both added and removed so bulk restructures delete the old timeline before creating parameters.
+
 ## [0.12.0]
 
 ### Added
@@ -146,7 +157,8 @@ First public version.
 - **Pluggable tools**: toolkits are plugins in `tools/`, like providers.
 - Settings and logs are kept in the user's own folder (`%APPDATA%\PromptCAD`, `~/Library/Application Support/PromptCAD`), outside the add-in.
 
-[Unreleased]: https://github.com/slim-gears/vibeshaper/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/slim-gears/vibeshaper/compare/v0.12.1...HEAD
+[0.12.1]: https://github.com/slim-gears/vibeshaper/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/slim-gears/vibeshaper/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/slim-gears/vibeshaper/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/slim-gears/vibeshaper/compare/v0.9.0...v0.10.0

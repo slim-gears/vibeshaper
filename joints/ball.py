@@ -52,12 +52,17 @@ class BallJoint(BaseJoint):
             inp.setAsBallJointMotion(p_dir, y_dir, p_ent, y_ent)
         joint = ctx.parent_comp.asBuiltJoints.add(inp)
         ctx.set_name(joint, spec)
-        motion = getattr(joint, 'jointMotion', None)
-        if motion is not None:
-            ctx.apply_limits(motion.pitchLimits, spec.get('pitch_limits'), ctx.rad)
-            ctx.apply_limits(motion.yawLimits, spec.get('yaw_limits'), ctx.rad)
-            ctx.apply_limits(motion.rollLimits, spec.get('roll_limits'), ctx.rad)
-            self.apply_motion(spec, joint, ctx.cm, ctx.rad)
+        self.apply_limits_and_motion(spec, joint, ctx.cm, ctx.rad, ctx.apply_limits)
+
+    def apply_limits_and_motion(self, spec: Dict[str, Any], live: Any, cm, rad, apply_limits) -> bool:
+        motion = getattr(live, 'jointMotion', None)
+        if motion is None:
+            return False
+        apply_limits(motion.pitchLimits, spec.get('pitch_limits'), rad)
+        apply_limits(motion.yawLimits, spec.get('yaw_limits'), rad)
+        apply_limits(motion.rollLimits, spec.get('roll_limits'), rad)
+        self.apply_motion(spec, live, cm, rad)
+        return True
 
     def apply_motion(self, spec: Dict[str, Any], live: Any, cm, rad) -> None:
         motion = getattr(live, 'jointMotion', None)

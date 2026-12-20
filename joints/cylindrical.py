@@ -31,11 +31,16 @@ class CylindricalJoint(BaseJoint):
         inp.setAsCylindricalJointMotion(ctx.axis_dir[ax])
         joint = ctx.parent_comp.asBuiltJoints.add(inp)
         ctx.set_name(joint, spec)
-        motion = getattr(joint, 'jointMotion', None)
-        if motion is not None:
-            ctx.apply_limits(motion.rotationLimits, spec.get('rotation_limits'), ctx.rad)
-            ctx.apply_limits(motion.slideLimits, spec.get('slide_limits'), ctx.cm)
-            self.apply_motion(spec, joint, ctx.cm, ctx.rad)
+        self.apply_limits_and_motion(spec, joint, ctx.cm, ctx.rad, ctx.apply_limits)
+
+    def apply_limits_and_motion(self, spec: Dict[str, Any], live: Any, cm, rad, apply_limits) -> bool:
+        motion = getattr(live, 'jointMotion', None)
+        if motion is None:
+            return False
+        apply_limits(motion.rotationLimits, spec.get('rotation_limits'), rad)
+        apply_limits(motion.slideLimits, spec.get('slide_limits'), cm)
+        self.apply_motion(spec, live, cm, rad)
+        return True
 
     def apply_motion(self, spec: Dict[str, Any], live: Any, cm, rad) -> None:
         motion = getattr(live, 'jointMotion', None)

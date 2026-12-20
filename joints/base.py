@@ -6,7 +6,9 @@ extraction. Joint plugins never import each other; they communicate through Join
 JointSyncContext.
 """
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Optional, Tuple
+import json
+import re
+from typing import Any, Callable, Dict, Optional, Set, Tuple
 
 AXES = ('x', 'y', 'z')
 JS_LEN = {'type': ['string', 'number']}
@@ -123,6 +125,31 @@ class BaseJoint:
     def apply_motion(self, spec: Dict[str, Any], live: Any, cm: Callable, rad: Callable) -> None:
         """Apply (or restore) live motion values (rotation/slide/pitch/yaw/roll) onto an existing Fusion joint."""
         return None
+
+    def can_update_live(self, old_spec: Dict[str, Any], new_spec: Dict[str, Any],
+                        dirty_params: Optional[Set[str]] = None) -> bool:
+        """True when only limits, motion values, or display name changed (no structural joint rebuild needed)."""
+        if self.fusion_collection != 'asBuiltJoints':
+            return False
+        live_keys = set(self.limit_keys) | set(self.value_keys) | {'name'}
+        if not (live_keys - {'name'}):
+            return False
+        old_struct = {k: v for k, v in old_spec.items() if k not in live_keys}
+        new_struct = {k: v for k, v in new_spec.items() if k not in live_keys}
+        if old_struct != new_struct:
+            return False
+        if dirty_params:
+            struct_expr_keys = [k for k in self.expr_keys if k not in live_keys]
+            if struct_expr_keys:
+                blob = json.dumps([new_spec.get(k) for k in struct_expr_keys if k in new_spec])
+                if set(re.findall(r'[A-Za-z_][A-Za-z0-9_]*', blob)) & dirty_params:
+                    return False
+        return True
+
+    def apply_limits_and_motion(self, spec: Dict[str, Any], live: Any, cm: Callable, rad: Callable,
+                                apply_limits: Callable) -> bool:
+        """Update an existing live Fusion joint's limits and motion values in-place."""
+        return False
 
     def sync(self, spec: Dict[str, Any], live: Any, ctx: JointSyncContext) -> bool:
         return False

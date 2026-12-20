@@ -1,15 +1,26 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "vibeshaper",
-  "displayName": "VibeShaper Fusion 360",
-  "version": "0.12.0",
-  "description": "Connect to Autodesk Fusion 360 via the VibeShaper MCP server and DSL skill: inspect 3D designs, capture viewport screenshots, and build parametric CAD parts and assemblies.",
+  "displayName": "VibeShaper",
+  "version": "0.12.1",
+  "description": "Design, inspect, and build parametric 3D CAD parts and assemblies in Autodesk Fusion 360 via a declarative JSON DSL and local MCP server.",
   "logo": "AddInIcon.svg",
   "author": {
-    "name": "Denisiry",
+    "name": "Denis Itskovich",
     "url": "https://github.com/slim-gears/vibeshaper"
   },
   "homepage": "https://github.com/slim-gears/vibeshaper",
   "repository": "https://github.com/slim-gears/vibeshaper",
+  "license": "MIT",
+  "keywords": [
+    "fusion360",
+    "cad",
+    "parametric",
+    "3d-printing",
+    "mechanical-engineering",
+    "bom",
+    "mcp"
+  ],
   "suggestedPrompts": [
     "Design and build a wall mounting clip for a 25 mm OD PVC pipe in Fusion 360",
     "Inspect the active Fusion 360 design and create a matching snap-fit lid",
