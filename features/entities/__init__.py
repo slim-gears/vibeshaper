@@ -72,14 +72,14 @@ def prompt() -> str:
     return '\n'.join(e.prompt.strip('\n') for e in get_all_entities() if e.prompt and e.prompt.strip())
 
 
-def validate_entity(e: Dict, where: str, ent_ids: Set[str], dim: Optional[int] = None) -> None:
+def validate_entity(e: Dict, where: str, ent_ids: Set[str], dim: Optional[int] = None, val_ctx=None) -> None:
     h.need(e, where, 'type')
     ent = get_entity(e['type'])
     if not ent:
         known = tuple(x.type for x in get_all_entities())
         raise ValueError(f'{where}: type must be one of {known}')
     h.need(e, where, *ent.required)
-    ent.validate(e, where, ent_ids)
+    ent.validate_with_ctx(e, where, ent_ids, val_ctx)
     if dim is not None:
         pdims = ent.point_dims(e)
         if dim == 3 and any(d != 3 for d in pdims):
@@ -92,12 +92,18 @@ def validate_entity(e: Dict, where: str, ent_ids: Set[str], dim: Optional[int] =
         ent_ids.add(e['id'])
 
 
-def draw(sk, e, ex, cm, pt, ent_map=None) -> None:
+def required_live_sketches(e: Dict) -> Set[str]:
+    """Earlier sketch IDs whose live entity maps are needed to draw entity `e`."""
+    ent = get_entity(e.get('type', ''))
+    return set(ent.required_live_sketches(e)) if ent else set()
+
+
+def draw(sk, e, ex, cm, pt, ent_map=None, build_ctx=None) -> None:
     """Draw one sketch entity onto `sk`; pt(a, b) maps DSL plane coords (cm) -> sketch Point3D."""
     ent = get_entity(e['type'])
     if not ent:
         raise ValueError(f'unknown entity type {e["type"]!r}')
-    ent.draw(sk, e, EntityDrawContext(sk, ex, cm, pt, ent_map))
+    ent.draw(sk, e, EntityDrawContext(sk, ex, cm, pt, ent_map, build_ctx))
 
 
 def _auto_discover() -> None:

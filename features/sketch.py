@@ -1,7 +1,7 @@
 """Sketch timeline feature."""
 import sys
 
-from .base import BaseFeature, JS_LEN, JS_PLANE, PLANES, SKETCH_PLANES
+from .base import BaseFeature, JS_LEN, SKETCH_PLANES
 from . import _helpers as h
 from . import entities
 
@@ -19,11 +19,13 @@ class SketchFeature(BaseFeature):
     is_sketch = True
     prompt = (
         'Sketch:\n'
-        '   {"op": "sketch", "id": unique_name, "plane": "xy"|"xz"|"yz"|"3d", "offset": length (optional, 2D planes only), '
+        '   {"op": "sketch", "id": unique_name, "plane": "xy"|"xz"|"yz"|"3d"|"top"|"bottom"|face_object, '
+        '"offset": length (optional, 2D planes/faces only), "target": body_or_feature_id (optional, for face planes), '
         '"entities": [entity, ...], "constraints": [{"type": "perpendicular"|"parallel"|"concentric"|"tangent"|"equal"|"coincident", '
         '"entities": [id1, id2]}, {"type": "midpoint", "point": pt_id, "entity": line_id}, '
         '{"type": "symmetry", "entities": [id1, id2], "symmetry_line": line_id}, ...] (optional)}\n'
-        '   (With `"plane": "3d"`, open/closed 3D curves use world coordinates `[x, y, z]` for 3D sweep paths or loft guide rails.)'
+        '   (With `"plane": "3d"`, open/closed 3D curves use world coordinates `[x, y, z]` for 3D sweep paths or loft guide rails.\n'
+        '    With a planar face selector in `"plane"` e.g. `"top"` or `{"feature": "base", "faces": "end"}`, the sketch sits directly on that face.)'
     )
 
     def __init__(self):
@@ -37,8 +39,12 @@ class SketchFeature(BaseFeature):
 
     def get_schema(self):
         return {
-            'plane': JS_PLANE,
+            'plane': {'anyOf': [
+                {'enum': list(SKETCH_PLANES) + [s for s in h.FACE_SELECTORS if s not in ('none', 'all')]},
+                h.JS_FACES['anyOf'][1],
+            ]},
             'offset': JS_LEN,
+            'target': {'type': 'string'},
             'entities': entities.schema(),
             'constraints': {
                 'type': 'array',
@@ -67,18 +73,21 @@ class SketchFeature(BaseFeature):
 
     def validate(self, step, where, ctx):
         h.need(step, where, 'id', 'plane', 'entities')
-        if step['plane'] not in SKETCH_PLANES:
-            raise ValueError(f'{where}: plane must be one of {SKETCH_PLANES}')
-        is_3d = step['plane'] == '3d'
+        plane_spec = step['plane']
+        is_3d = plane_spec == '3d'
+        if not is_3d:
+            h.check_plane_or_face(plane_spec, where, ctx.features, field='plane')
         if is_3d and step.get('offset') not in (None, 0, '0', '0 mm'):
             raise ValueError(f'{where}: 3d sketches do not take an offset')
+        if is_3d and 'target' in step:
+            raise ValueError(f'{where}: 3d sketches do not take a target')
         if step['id'] in ctx.sketches:
             raise ValueError(f'{where}: duplicate sketch id {step["id"]!r}')
         if not isinstance(step['entities'], list) or not step['entities']:
             raise ValueError(f'{where}: entities must be a non-empty list')
         ent_ids = set()
         for j, e in enumerate(step['entities']):
-            entities.validate_entity(e, f'{where}.entities[{j}]', ent_ids, dim=3 if is_3d else 2)
+            entities.validate_entity(e, f'{where}.entities[{j}]', ent_ids, dim=3 if is_3d else 2, val_ctx=ctx)
 
         if 'constraints' in step:
             if not isinstance(step['constraints'], list):
@@ -97,18 +106,29 @@ class SketchFeature(BaseFeature):
                     if base_id not in ent_ids:
                         raise ValueError(f'{cw}: target entity {t_name!r} not found in sketch entities')
         ctx.sketches.add(step['id'])
+        ctx.sketch_entities[step['id']] = set(ent_ids)
 
     def execute(self, step, ctx):
         import adsk.core
 
         P = adsk.core.Point3D.create
-        is_3d = step['plane'] == '3d'
-        plane = ctx.base_planes['xy' if is_3d else step['plane']]
+        plane_spec = step['plane']
+        is_3d = plane_spec == '3d'
+        if is_3d:
+            plane = ctx.base_planes['xy']
+            axis_plane = None
+        elif isinstance(plane_spec, str) and plane_spec.lower() in ctx.base_planes:
+            axis_plane = plane_spec.lower()
+            plane = ctx.base_planes[axis_plane]
+        else:
+            face = h.resolve_plane_or_face(
+                plane_spec, ctx, target=step.get('target'), planar_only=True, field='plane',
+            )
+            plane = face
+            axis_plane = h.axis_plane_from_normal(h.face_normal(face))
         off = step.get('offset')
         if not is_3d and off not in (None, 0, '0', '0 mm'):
-            pi = ctx.root.constructionPlanes.createInput()
-            pi.setByOffset(plane, adsk.core.ValueInput.createByString(ctx.ex(off)))
-            plane = ctx.root.constructionPlanes.add(pi)
+            plane = h.offset_plane(ctx.root, plane, ctx.ex(off))
         sk = ctx.root.sketches.add(plane)
         sk.name = str(step['id'])
         if hasattr(sk, 'is3D') and is_3d:
@@ -119,17 +139,20 @@ class SketchFeature(BaseFeature):
         if is_3d:
             def pt(x, y, z=0, sk=sk):
                 return sk.modelToSketchSpace(P(x, y, z))
-        else:
-            to_world = ctx.world[step['plane']]
+        elif axis_plane is not None:
+            to_world = ctx.world[axis_plane]
 
             def pt(a, b, sk=sk, to_world=to_world):
                 p = sk.modelToSketchSpace(P(*to_world(a, b)))
                 p.z = 0
                 return p
+        else:
+            def pt(a, b):
+                return P(a, b, 0)
 
         ent_map = {}
         for e in step['entities']:
-            entities.draw(sk, e, ctx.ex, ctx.cm, pt, ent_map)
+            entities.draw(sk, e, ctx.ex, ctx.cm, pt, ent_map, build_ctx=ctx)
 
         # Process explicit sketch constraints
         for c in step.get('constraints', []):
@@ -164,10 +187,22 @@ class SketchFeature(BaseFeature):
                 pass
 
         # Never fix geometry: fixed curves ignore later parameter changes.
+        h.hide(sk)
         ctx.sketches[step['id']] = sk
+        if hasattr(ctx, 'sketch_entities') and isinstance(ctx.sketch_entities, dict):
+            ctx.sketch_entities[step['id']] = ent_map
+        if hasattr(ctx, 'sketch_pt_fns') and isinstance(ctx.sketch_pt_fns, dict):
+            ctx.sketch_pt_fns[step['id']] = pt
 
     def rebuild_refs(self, step):
         return step.get('entities') if step.get('plane') == '3d' else None
+
+    def required_live_sketches(self, step):
+        out = set()
+        for e in (step.get('entities') or ()):
+            if isinstance(e, dict):
+                out.update(entities.required_live_sketches(e))
+        return out
 
     def sync_step(self, step, entity, ctx):
         return ctx.sync_sketch(step, entity)

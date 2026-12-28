@@ -3,13 +3,19 @@
 Pure stdlib so it can be tested outside Fusion. A design document holds a ChatStore;
 each Chat owns one timeline group (its current version) and the model conversation.
 """
+import base64
 import copy
 import json
 import time
 import uuid
+import zlib
 
 STORE_VERSION = 1
 TITLE_LEN = 48
+ATTR_CHUNK_MAX = 256 * 1024  # 256 KiB per Fusion attribute (8x below Fusion's 2 MiB SegmentSaver limit)
+_ZLIB_PREFIX = 'VSZ1:'
+_CHUNK_PREFIX = 'VSZ1C:'
+_JSON_TURN_COMPACT_THRESHOLD = 4096
 
 
 def _new_id():
@@ -18,6 +24,82 @@ def _new_id():
 
 def looks_like_json(text):
     return text.lstrip().startswith('{')
+
+
+def _count_dsl_steps(d):
+    if not isinstance(d, dict):
+        return 0
+    total = len(d.get('timeline') or [])
+    for c in (d.get('components') or ()):
+        total += _count_dsl_steps(c)
+    return total
+
+
+def _compact_json_turn_text(text):
+    """Replace large raw DSL JSON strings in user turns with a compact pill summary.
+
+    The full DSL is already persisted in `versions[i]['dsl']`; duplicating 80+ KB of
+    escaped JSON inside every user turn bloats Fusion's document attributes.
+    """
+    if not isinstance(text, str) or len(text) <= _JSON_TURN_COMPACT_THRESHOLD or not looks_like_json(text):
+        return text
+    try:
+        d = json.loads(text)
+    except Exception:
+        return text
+    if not isinstance(d, dict):
+        return text
+    summary = {'steps': _count_dsl_steps(d)}
+    if d.get('name'):
+        summary['name'] = str(d['name'])
+    return json.dumps(summary)
+
+
+def encode_storage(payload, chunk_size=ATTR_CHUNK_MAX):
+    """Encode `payload` into one or more Fusion attribute strings, each <= `chunk_size` bytes.
+
+    Small payloads (<= `chunk_size` UTF-8 bytes) stay plain JSON for backward compatibility.
+    Larger payloads are zlib+base64 compressed (`VSZ1:`), and split into `VSZ1C:<n>:<part0>`,
+    `<part1>`, ... chunks whenever needed so no single Fusion attribute ever approaches
+    Fusion's 2 MiB `SegmentSaver` limit.
+    """
+    raw = payload.encode('utf-8')
+    if len(raw) <= chunk_size:
+        return [payload]
+    b64 = base64.b64encode(zlib.compress(raw, 6)).decode('ascii')
+    single = _ZLIB_PREFIX + b64
+    if len(single) <= chunk_size:
+        return [single]
+    # Reserve room for the worst-case header 'VSZ1C:<n>:' on chunk 0
+    hdr_reserve = len(_CHUNK_PREFIX) + 12
+    step = max(64, chunk_size - hdr_reserve)
+    parts = [b64[i:i + step] for i in range(0, len(b64), step)]
+    parts[0] = f'{_CHUNK_PREFIX}{len(parts)}:{parts[0]}'
+    return parts
+
+
+def decode_storage(chunks):
+    """Decode attribute string(s) produced by `encode_storage` (or legacy plain JSON)."""
+    if not chunks:
+        return ''
+    head = chunks[0] or ''
+    if head.startswith(_ZLIB_PREFIX):
+        try:
+            return zlib.decompress(base64.b64decode(head[len(_ZLIB_PREFIX):])).decode('utf-8')
+        except Exception:
+            return ''
+    if head.startswith(_CHUNK_PREFIX):
+        try:
+            rest = head[len(_CHUNK_PREFIX):]
+            n_str, p0 = rest.split(':', 1)
+            n = int(n_str)
+            if len(chunks) < n:
+                return ''
+            b64 = p0 + ''.join(chunks[1:n])
+            return zlib.decompress(base64.b64decode(b64)).decode('utf-8')
+        except Exception:
+            return ''
+    return head
 
 
 def make_title(text):
@@ -95,6 +177,9 @@ class Chat:
         }
         if manifest is not None:
             v['manifest'] = copy.deepcopy(manifest)
+        # Only the active version uses manifest for incremental delta builds; drop stale ones.
+        for prev_v in self.versions:
+            prev_v.pop('manifest', None)
         self.versions.append(v)
         self.current = n
         return v
@@ -115,7 +200,9 @@ class Chat:
     def add_user_turn(self, text):
         if not self.turns and self.title == 'New chat':
             self.title = make_title(text)
-        return self._turn(role='user', text=text, is_json=looks_like_json(text))
+        is_js = looks_like_json(text)
+        stored = _compact_json_turn_text(text) if is_js else text
+        return self._turn(role='user', text=stored, is_json=is_js)
 
     def add_assistant_turn(self, kind, **fields):
         """kind: 'model' (asked the model), 'json' (built pasted/edited JSON), 'restore'."""
@@ -176,9 +263,19 @@ class Chat:
 
     # ----- persistence --------------------------------------------------
     def to_dict(self):
+        versions = [
+            ({k: val for k, val in v.items() if k != 'manifest'} if v.get('n') != self.current else v)
+            for v in self.versions
+        ]
+        turns = [
+            ({**t, 'text': _compact_json_turn_text(t['text'])}
+             if t.get('is_json') and isinstance(t.get('text'), str) and len(t['text']) > _JSON_TURN_COMPACT_THRESHOLD
+             else t)
+            for t in self.turns
+        ]
         return {
             'id': self.id, 'title': self.title, 'created': self.created,
-            'messages': self.messages, 'turns': self.turns, 'versions': self.versions,
+            'messages': self.messages, 'turns': turns, 'versions': versions,
             'current': self.current, 'pending_manual': self.pending_manual,
             'target': dict(self.target),
         }
@@ -274,6 +371,10 @@ class ChatStore:
         s = cls()
         if not text:
             return s
+        if isinstance(text, str) and text.startswith(_ZLIB_PREFIX):
+            text = decode_storage([text])
+            if not text:
+                return s
         try:
             data = json.loads(text)
         except ValueError:

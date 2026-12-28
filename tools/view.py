@@ -163,7 +163,30 @@ TOOL_SPECS = [
                 },
                 'fit': {
                     'type': 'boolean',
-                    'description': 'Zoom-fit the model before taking each snapshot (default true).',
+                    'description': (
+                        'Automatically frame the visible model (or `focus` target) to fit cleanly inside the '
+                        'output `width`x`height` image with ~15% padding before taking each snapshot (default true).'
+                    ),
+                },
+                'focus': {
+                    'description': (
+                        'Optional close-up target to frame instead of the whole assembly: a component/occurrence/body '
+                        'name (or list of names) to zoom tightly onto, or a 3D region in mm: '
+                        '{"center": [x, y, z], "radius": r_mm} or {"min": [x0, y0, z0], "max": [x1, y1, z1]}.'
+                    ),
+                    'oneOf': [
+                        {'type': 'string'},
+                        {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1},
+                        {
+                            'type': 'object',
+                            'properties': {
+                                'center': {'type': 'array', 'items': {'type': 'number'}, 'minItems': 3, 'maxItems': 3},
+                                'radius': {'type': 'number'},
+                                'min': {'type': 'array', 'items': {'type': 'number'}, 'minItems': 3, 'maxItems': 3},
+                                'max': {'type': 'array', 'items': {'type': 'number'}, 'minItems': 3, 'maxItems': 3},
+                            },
+                        },
+                    ],
                 },
                 'width': {
                     'type': 'integer',
@@ -207,21 +230,174 @@ def _pump_ui(cycles=2):
         pass
 
 
-def _fit_viewport(viewport):
-    """Ensure the viewport zoom is fitted to the model immediately without smooth-transition lag."""
-    if hasattr(viewport, 'fit'):
+def _camera_type_enum():
+    try:
+        import adsk.core
+        ct = getattr(adsk.core, 'CameraTypes', None)
+        if ct is not None:
+            return (
+                getattr(ct, 'OrthographicCameraType', 0),
+                getattr(ct, 'PerspectiveCameraType', 1),
+                getattr(ct, 'PerspectiveWithOrthoFacesCameraType', 2),
+            )
+    except Exception:
+        pass
+    return (0, 1, 2)
+
+
+def _cam_type_from_label(text):
+    s = str(text or '').strip().lower()
+    if not s:
+        return None
+    ortho_t, persp_t, persp_ortho_t = _camera_type_enum()
+    compact = re.sub(r'[\s_\-]+', '', s)
+    if 'perspectivewithortho' in compact or ('ortho' in s and 'face' in s):
+        return persp_ortho_t
+    if 'orthographic' in s or compact in ('ortho', 'cameraorthographic', 'orthographiccamera'):
+        return ortho_t
+    if 'perspective' in s:
+        return persp_t
+    return None
+
+
+def _inspect_control_def_camera_type(ctrl_def, fallback_label=''):
+    if ctrl_def is None:
+        return None
+    # ListControlDefinition (e.g. Display Settings -> Camera dropdown)
+    last_sel = getattr(ctrl_def, 'lastSelected', None)
+    if last_sel is not None:
+        hit = _cam_type_from_label(getattr(last_sel, 'name', ''))
+        if hit is not None:
+            return hit
+    list_items = getattr(ctrl_def, 'listItems', None)
+    n_items = getattr(list_items, 'count', 0) if list_items is not None else 0
+    if isinstance(n_items, int):
+        for i in range(n_items):
+            try:
+                it = list_items.item(i)
+                if getattr(it, 'isSelected', False):
+                    hit = _cam_type_from_label(getattr(it, 'name', ''))
+                    if hit is not None:
+                        return hit
+            except Exception:
+                pass
+    # CheckBoxControlDefinition (individual radio/checkable camera menu items)
+    if getattr(ctrl_def, 'isChecked', False) is True:
+        hit = _cam_type_from_label(f'{getattr(ctrl_def, "name", "")} {fallback_label}')
+        if hit is not None:
+            return hit
+    return None
+
+
+def _detect_ui_camera_type(app):
+    """Read the true active Camera display mode from Fusion's UI controls.
+
+    Workaround for a Fusion API quirk where `viewport.camera.cameraType` reports
+    `PerspectiveCameraType` (or `OrthographicCameraType`) even when Display Settings -> Camera
+    is set to `PerspectiveWithOrthoFacesCameraType`.
+    """
+    ui = getattr(app, 'userInterface', None) if app is not None else None
+    if ui is None:
+        return None
+    cmd_defs = getattr(ui, 'commandDefinitions', None)
+    if cmd_defs is not None and hasattr(cmd_defs, 'itemById'):
+        for cid in (
+            'ViewCameraCommand',
+            'PerspectiveWithOrthoFacesCommand',
+            'PerspectiveWithOrthoFacesCameraCommand',
+            'CameraPerspectiveWithOrthoFaces',
+            'PerspectiveCameraCommand',
+            'CameraPerspective',
+            'OrthographicCameraCommand',
+            'CameraOrthographic',
+        ):
+            try:
+                cd = cmd_defs.itemById(cid)
+            except Exception:
+                cd = None
+            if cd is not None:
+                hit = _inspect_control_def_camera_type(
+                    getattr(cd, 'controlDefinition', None),
+                    f'{getattr(cd, "id", "")} {getattr(cd, "name", "")}',
+                )
+                if hit is not None:
+                    return hit
+
+    toolbars = getattr(ui, 'toolbars', None)
+    if toolbars is not None and hasattr(toolbars, 'itemById'):
         try:
-            viewport.fit()
+            nav = toolbars.itemById('NavToolbar')
+        except Exception:
+            nav = None
+        if nav is not None:
+            def _walk(ctrls, depth=0):
+                if ctrls is None or depth > 4:
+                    return None
+                n_ctrls = getattr(ctrls, 'count', 0)
+                if not isinstance(n_ctrls, int):
+                    return None
+                for i in range(n_ctrls):
+                    try:
+                        c = ctrls.item(i)
+                    except Exception:
+                        continue
+                    cid = str(getattr(c, 'id', '') or '')
+                    cname = str(getattr(c, 'name', '') or '')
+                    low = f'{cid} {cname}'.lower()
+                    sub = getattr(c, 'controls', None)
+                    if sub is not None:
+                        hit = _walk(sub, depth + 1)
+                        if hit is not None:
+                            return hit
+                    else:
+                        cd = getattr(c, 'commandDefinition', None)
+                        if cd is not None:
+                            lbl = f'{cid} {cname} {getattr(cd, "id", "")} {getattr(cd, "name", "")}'
+                            if any(k in lbl.lower() for k in ('camera', 'ortho', 'persp')):
+                                hit = _inspect_control_def_camera_type(
+                                    getattr(cd, 'controlDefinition', None), lbl,
+                                )
+                                if hit is not None:
+                                    return hit
+                return None
+
+            hit = _walk(getattr(nav, 'controls', None))
+            if hit is not None:
+                return hit
+    return None
+
+
+def _detect_camera_type(app, cam):
+    """Return the user's true cameraType (preferring UI display state over Fusion's buggy camera getter)."""
+    ui_type = _detect_ui_camera_type(app)
+    if ui_type is not None:
+        return ui_type
+    return getattr(cam, 'cameraType', None) if cam is not None else None
+
+
+def _apply_camera_type(cam, cam_type):
+    if cam is not None and cam_type is not None and hasattr(cam, 'cameraType'):
+        try:
+            cam.cameraType = cam_type
         except Exception:
             pass
+
+
+def _fit_viewport(viewport, cam_type=None):
+    """Fallback fit when no model bounding box is available (uses instant isFitView without animation race)."""
     cam = getattr(viewport, 'camera', None)
-    if cam is not None:
+    if cam is not None and hasattr(cam, 'isFitView'):
+        _apply_camera_type(cam, cam_type)
         if hasattr(cam, 'isSmoothTransition'):
             cam.isSmoothTransition = False
-        if hasattr(cam, 'isFitView'):
-            cam.isFitView = True
+        cam.isFitView = True
         try:
             viewport.camera = cam
+        except Exception:
+            pass
+    elif hasattr(viewport, 'fit'):
+        try:
+            viewport.fit()
         except Exception:
             pass
     if hasattr(viewport, 'refresh'):
@@ -230,6 +406,83 @@ def _fit_viewport(viewport):
         except Exception:
             pass
     _pump_ui(2)
+
+
+_ORTHO_FACE_VIEWS = frozenset(('front', 'back', 'top', 'bottom', 'left', 'right'))
+_DEFAULT_FOV_RAD = math.radians(35.0)
+_MIN_SAFE_FOV_RAD = math.radians(20.0)
+_MAX_SAFE_FOV_RAD = math.radians(70.0)
+
+
+def _clean_fov_rad(fov_y):
+    """Return a sane perspective vertical FOV in radians (guards against Fusion's ortho-face tiny angles)."""
+    try:
+        v = float(fov_y)
+    except (TypeError, ValueError):
+        return _DEFAULT_FOV_RAD
+    if _MIN_SAFE_FOV_RAD <= v <= _MAX_SAFE_FOV_RAD:
+        return v
+    return _DEFAULT_FOV_RAD
+
+
+def _new_camera(viewport):
+    """Create a fresh Fusion Camera with zero stale state from prior shots, returning `(cam, is_fresh)`."""
+    try:
+        import adsk.core
+        cam_cls = getattr(adsk.core, 'Camera', None)
+        if cam_cls is not None and hasattr(cam_cls, 'create'):
+            cam = cam_cls.create()
+            if cam is not None:
+                return cam, True
+    except Exception:
+        pass
+    return viewport.camera, False
+
+
+def _compute_framed_camera(eye_dir, up_vec, bounds_cm, img_w, img_h, fov_y=None, pad=1.15, ortho=False):
+    """Compute exact `(target_cm, eye_cm, up_unit, ext_w_cm, ext_h_cm)` framing `bounds_cm` in `(img_w, img_h)`.
+
+    Projects all 8 corners of `bounds_cm` into the camera's orthonormal `(right, up, view)` basis so
+    perspective foreshortening on front corners and output image aspect ratio are both respected without
+    clipping wide or tall parts.
+    """
+    (x0, y0, z0), (x1, y1, z1) = bounds_cm
+    cx, cy, cz = (x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5
+    e = _normalize(eye_dir)
+    dot = up_vec[0] * e[0] + up_vec[1] * e[1] + up_vec[2] * e[2]
+    u_raw = (up_vec[0] - dot * e[0], up_vec[1] - dot * e[1], up_vec[2] - dot * e[2])
+    u = _normalize(u_raw) if (u_raw[0] * u_raw[0] + u_raw[1] * u_raw[1] + u_raw[2] * u_raw[2]) > 1e-12 else _normalize(up_vec)
+    r = (u[1] * e[2] - u[2] * e[1], u[2] * e[0] - u[0] * e[2], u[0] * e[1] - u[1] * e[0])
+
+    img_aspect = max(float(img_w) / max(float(img_h), 1.0), 0.1)
+    fov_rad = _clean_fov_rad(fov_y)
+    tan_half = max(math.tan(fov_rad * 0.5), 0.05)
+
+    half_w = 0.05
+    half_h = 0.05
+    half_d = 0.0
+    dist_persp = 0.0
+    for px in (x0, x1):
+        for py in (y0, y1):
+            for pz in (z0, z1):
+                vx, vy, vz = px - cx, py - cy, pz - cz
+                cx_k = vx * r[0] + vy * r[1] + vz * r[2]
+                cy_k = vx * u[0] + vy * u[1] + vz * u[2]
+                cz_k = vx * e[0] + vy * e[1] + vz * e[2]
+                half_w = max(half_w, abs(cx_k))
+                half_h = max(half_h, abs(cy_k))
+                half_d = max(half_d, abs(cz_k))
+                need_h = max(abs(cy_k), abs(cx_k) / img_aspect, 0.05)
+                dist_persp = max(dist_persp, cz_k + (pad * need_h) / tan_half)
+
+    req_half_h = max(pad * half_h, (pad * half_w) / img_aspect)
+    req_half_w = req_half_h * img_aspect
+    if ortho:
+        dist = max(dist_persp, half_d * 2.5 + 10.0, 20.0)
+    else:
+        dist = max(dist_persp, half_d * 1.25 + 0.5, 1.0)
+    eye = (cx + e[0] * dist, cy + e[1] * dist, cz + e[2] * dist)
+    return (cx, cy, cz), eye, u, 2.0 * req_half_w, 2.0 * req_half_h
 
 
 def _parse_angle_deg(val, where):
@@ -339,11 +592,12 @@ def _parse_view_spec(item, idx, default_turns=()):
     return {'base': base, 'rotate': turns, 'label': _format_view_label(base, turns)}
 
 
-def _set_camera_view(viewport, view_name, fit=True, turns=(), orig_dirs=None):
+def _set_camera_view(viewport, view_name, fit=True, turns=(), orig_dirs=None, cam_type=None,
+                     bounds_cm=None, img_w=DEFAULT_WIDTH, img_h=DEFAULT_HEIGHT, fov_y=None):
     """Orient `viewport` to `view_name` (optionally rotated by `turns` around world axes) and fit."""
-    if view_name == 'current' and not turns:
+    if view_name == 'current' and not turns and not (fit and bounds_cm is not None):
         if fit:
-            _fit_viewport(viewport)
+            _fit_viewport(viewport, cam_type=cam_type)
         elif hasattr(viewport, 'refresh'):
             viewport.refresh()
         return
@@ -366,14 +620,6 @@ def _set_camera_view(viewport, view_name, fit=True, turns=(), orig_dirs=None):
     else:
         (dx, dy, dz), (ux, uy, uz) = eye_dir, up_vec
 
-    cam = viewport.camera
-    tgt = getattr(cam, 'target', None)
-    eye = getattr(cam, 'eye', None)
-    dist = 10.0
-    if tgt is not None and eye is not None:
-        dist = math.sqrt((eye.x - tgt.x) ** 2 + (eye.y - tgt.y) ** 2 + (eye.z - tgt.z) ** 2) or 10.0
-    norm = math.sqrt(dx * dx + dy * dy + dz * dz) or 1.0
-    scale = dist / norm
     try:
         import adsk.core
         pt_cls = getattr(adsk.core, 'Point3D', None)
@@ -381,6 +627,63 @@ def _set_camera_view(viewport, view_name, fit=True, turns=(), orig_dirs=None):
     except ImportError:
         pt_cls, vec_cls = None, None
 
+    if fit and bounds_cm is not None:
+        # Use a fresh Camera with a pure Orthographic or Perspective type per shot (avoiding Fusion's
+        # PerspectiveWithOrthoFaces cross-shot state corruption).
+        ortho_t, persp_t, _ = _camera_type_enum()
+        use_ortho = (cam_type == ortho_t) or (view_name in _ORTHO_FACE_VIEWS and not turns)
+        shot_type = ortho_t if use_ortho else persp_t
+        fov_rad = _clean_fov_rad(fov_y)
+        tgt_c, eye_c, up_c, ext_w, ext_h = _compute_framed_camera(
+            (dx, dy, dz), (ux, uy, uz), bounds_cm, img_w, img_h, fov_y=fov_rad, ortho=use_ortho,
+        )
+        prev_vp_type = getattr(getattr(viewport, 'camera', None), 'cameraType', None)
+        cam, is_fresh = _new_camera(viewport)
+
+        def _configure_and_apply(c):
+            _apply_camera_type(c, shot_type if cam_type is not None else None)
+            _assign_vec(c, 'target', tgt_c, pt_cls)
+            _assign_vec(c, 'eye', eye_c, pt_cls)
+            _assign_vec(c, 'upVector', up_c, vec_cls)
+            if use_ortho:
+                if hasattr(c, 'setExtents'):
+                    try:
+                        c.setExtents(ext_w, ext_h)
+                    except Exception:
+                        pass
+            elif hasattr(c, 'perspectiveAngle'):
+                try:
+                    c.perspectiveAngle = fov_rad
+                except Exception:
+                    pass
+            if hasattr(c, 'isSmoothTransition'):
+                c.isSmoothTransition = False
+            if hasattr(c, 'isFitView'):
+                c.isFitView = False
+            viewport.camera = c
+
+        _configure_and_apply(cam)
+        # Fusion ignores setExtents / perspectiveAngle on the very first assignment that switches
+        # cameraType (e.g. Perspective -> Orthographic on `iso` -> `back`). Re-apply once the viewport
+        # is already in `shot_type` so extents/FOV always take effect cleanly.
+        if is_fresh and cam_type is not None and prev_vp_type != shot_type:
+            _pump_ui(1)
+            cam2 = getattr(viewport, 'camera', None) or cam
+            _configure_and_apply(cam2)
+        if hasattr(viewport, 'refresh'):
+            viewport.refresh()
+        _pump_ui(2)
+        return is_fresh
+
+    cam = viewport.camera
+    _apply_camera_type(cam, cam_type)
+    tgt = getattr(cam, 'target', None)
+    eye = getattr(cam, 'eye', None)
+    dist = 10.0
+    if tgt is not None and eye is not None:
+        dist = math.sqrt((eye.x - tgt.x) ** 2 + (eye.y - tgt.y) ** 2 + (eye.z - tgt.z) ** 2) or 10.0
+    norm = math.sqrt(dx * dx + dy * dy + dz * dz) or 1.0
+    scale = dist / norm
     tx, ty, tz = getattr(tgt, 'x', 0.0), getattr(tgt, 'y', 0.0), getattr(tgt, 'z', 0.0)
     _assign_vec(cam, 'eye', (tx + dx * scale, ty + dy * scale, tz + dz * scale), pt_cls)
     _assign_vec(cam, 'upVector', (ux, uy, uz), vec_cls)
@@ -390,15 +693,28 @@ def _set_camera_view(viewport, view_name, fit=True, turns=(), orig_dirs=None):
         cam.isFitView = bool(fit)
     viewport.camera = cam
     if fit:
-        _fit_viewport(viewport)
+        _fit_viewport(viewport, cam_type=cam_type)
     else:
         if hasattr(viewport, 'refresh'):
             viewport.refresh()
         _pump_ui(1)
+    return False
 
 
-def _model_bounds_mm(design):
-    """Compute world-space (min_xyz, max_xyz) in mm across all visible bodies in `design`, or None."""
+def _merge_bb(bb, mins, maxs):
+    if bb is None:
+        return False
+    p0, p1 = getattr(bb, 'minPoint', None), getattr(bb, 'maxPoint', None)
+    if p0 is None or p1 is None:
+        return False
+    for k, (lo, hi) in enumerate(((p0.x, p1.x), (p0.y, p1.y), (p0.z, p1.z))):
+        mins[k] = min(mins[k], min(lo, hi))
+        maxs[k] = max(maxs[k], max(lo, hi))
+    return True
+
+
+def _bounds_cm(design):
+    """Compute world-space (min_xyz, max_xyz) in cm across all visible bodies in `design`, or None."""
     root = getattr(design, 'rootComponent', None) if design is not None else None
     if root is None:
         return None
@@ -411,41 +727,125 @@ def _model_bounds_mm(design):
         if bodies is None:
             return
         count = getattr(bodies, 'count', 0)
+        if not isinstance(count, int):
+            return
         for i in range(count):
             b = bodies.item(i)
             if getattr(b, 'isVisible', True) is False or getattr(b, 'isLightBulbOn', True) is False:
                 continue
-            bb = getattr(b, 'boundingBox', None)
-            if bb is None:
-                continue
-            p0, p1 = getattr(bb, 'minPoint', None), getattr(bb, 'maxPoint', None)
-            if p0 is None or p1 is None:
-                continue
-            for k, (lo, hi) in enumerate(((p0.x, p1.x), (p0.y, p1.y), (p0.z, p1.z))):
-                mins[k] = min(mins[k], min(lo, hi) * CM)
-                maxs[k] = max(maxs[k], max(lo, hi) * CM)
-            found = True
+            if _merge_bb(getattr(b, 'boundingBox', None), mins, maxs):
+                found = True
 
     _add_bodies(getattr(root, 'bRepBodies', None))
     occs = getattr(root, 'allOccurrences', None) or getattr(root, 'occurrences', None)
-    if occs is not None:
-        for i in range(getattr(occs, 'count', 0)):
+    n_occs = getattr(occs, 'count', 0) if occs is not None else 0
+    if isinstance(n_occs, int):
+        for i in range(n_occs):
+            o = occs.item(i)
+            if getattr(o, 'isVisible', True) is False or getattr(o, 'isLightBulbOn', True) is False:
+                continue
+            if _merge_bb(getattr(o, 'boundingBox', None), mins, maxs):
+                found = True
+                continue
+            comp = getattr(o, 'component', None)
+            if comp is not None:
+                _add_bodies(getattr(comp, 'bRepBodies', None))
+    return (tuple(mins), tuple(maxs)) if found else None
+
+
+def _parse_focus_bounds_cm(focus, design):
+    """Resolve optional `focus` (name(s) or mm box/sphere) into world-space `(min_xyz, max_xyz)` in cm."""
+    if focus is None:
+        return None
+    if isinstance(focus, dict):
+        if 'center' in focus:
+            c = focus['center']
+            if not (isinstance(c, list) and len(c) == 3 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in c)):
+                raise ToolError('focus.center must be [x, y, z] in mm.')
+            rad = focus.get('radius', 25.0)
+            if isinstance(rad, bool) or not isinstance(rad, (int, float)) or float(rad) <= 0:
+                raise ToolError('focus.radius must be a positive number in mm.')
+            r_cm = float(rad) / CM
+            c_cm = tuple(float(v) / CM for v in c)
+            return (tuple(v - r_cm for v in c_cm), tuple(v + r_cm for v in c_cm))
+        if 'min' in focus and 'max' in focus:
+            p0, p1 = focus['min'], focus['max']
+            for lbl, pt in (('focus.min', p0), ('focus.max', p1)):
+                if not (isinstance(pt, list) and len(pt) == 3 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in pt)):
+                    raise ToolError(f'{lbl} must be [x, y, z] in mm.')
+            lo = tuple(min(float(a), float(b)) / CM for a, b in zip(p0, p1))
+            hi = tuple(max(float(a), float(b)) / CM for a, b in zip(p0, p1))
+            return (lo, hi)
+        raise ToolError('focus object must specify either {"center": [x, y, z], "radius": mm} or {"min": [...], "max": [...]}.')
+
+    if isinstance(focus, str):
+        queries = [focus.strip()] if focus.strip() else []
+    elif isinstance(focus, list):
+        if not focus or not all(isinstance(q, str) and q.strip() for q in focus):
+            raise ToolError('focus list must contain non-empty component/occurrence/body names.')
+        queries = [q.strip() for q in focus]
+    else:
+        raise ToolError('focus must be a name, a list of names, or a {"center", "radius"} / {"min", "max"} object.')
+    if not queries:
+        raise ToolError('focus must be a non-empty name or region.')
+
+    root = getattr(design, 'rootComponent', None) if design is not None else None
+    if root is None:
+        raise ToolError('No active Fusion design to resolve focus target.')
+
+    candidates = []  # (labels_lower_tuple, bb)
+    bodies = getattr(root, 'bRepBodies', None)
+    n_b = getattr(bodies, 'count', 0) if bodies is not None else 0
+    if isinstance(n_b, int):
+        for i in range(n_b):
+            b = bodies.item(i)
+            if getattr(b, 'isVisible', True) is False or getattr(b, 'isLightBulbOn', True) is False:
+                continue
+            bb = getattr(b, 'boundingBox', None)
+            if bb is not None:
+                labels = tuple(s.lower() for s in (getattr(b, 'name', ''), getattr(b, 'entityToken', '')) if s)
+                candidates.append((labels, bb))
+    occs = getattr(root, 'allOccurrences', None) or getattr(root, 'occurrences', None)
+    n_o = getattr(occs, 'count', 0) if occs is not None else 0
+    if isinstance(n_o, int):
+        for i in range(n_o):
             o = occs.item(i)
             if getattr(o, 'isVisible', True) is False or getattr(o, 'isLightBulbOn', True) is False:
                 continue
             bb = getattr(o, 'boundingBox', None)
             if bb is not None:
-                p0, p1 = getattr(bb, 'minPoint', None), getattr(bb, 'maxPoint', None)
-                if p0 is not None and p1 is not None:
-                    for k, (lo, hi) in enumerate(((p0.x, p1.x), (p0.y, p1.y), (p0.z, p1.z))):
-                        mins[k] = min(mins[k], min(lo, hi) * CM)
-                        maxs[k] = max(maxs[k], max(lo, hi) * CM)
-                    found = True
-                    continue
-            comp = getattr(o, 'component', None)
-            if comp is not None:
-                _add_bodies(getattr(comp, 'bRepBodies', None))
-    return (tuple(mins), tuple(maxs)) if found else None
+                comp = getattr(o, 'component', None)
+                labels = tuple(s.lower() for s in (
+                    getattr(o, 'name', ''),
+                    getattr(o, 'fullPathName', ''),
+                    getattr(comp, 'name', '') if comp is not None else '',
+                    getattr(o, 'entityToken', ''),
+                ) if s)
+                candidates.append((labels, bb))
+
+    mins = [float('inf'), float('inf'), float('inf')]
+    maxs = [float('-inf'), float('-inf'), float('-inf')]
+    found = False
+    for q in queries:
+        ql = q.lower()
+        exact = [bb for labels, bb in candidates if any(lb == ql or lb.split(':')[0] == ql for lb in labels)]
+        hits = exact if exact else [bb for labels, bb in candidates if any(ql in lb for lb in labels)]
+        if not hits:
+            raise ToolError(f'focus target "{q}" did not match any visible component, occurrence, or body.')
+        for bb in hits:
+            if _merge_bb(bb, mins, maxs):
+                found = True
+    if not found:
+        raise ToolError('focus target had no valid bounding box.')
+    return (tuple(mins), tuple(maxs))
+
+
+def _model_bounds_mm(design):
+    """Compute world-space (min_xyz, max_xyz) in mm across all visible bodies in `design`, or None."""
+    b_cm = _bounds_cm(design)
+    if b_cm is None:
+        return None
+    return (tuple(v * CM for v in b_cm[0]), tuple(v * CM for v in b_cm[1]))
 
 
 def _expand_sections(raw_sections, design):
@@ -616,12 +1016,32 @@ def capture_viewport(ctx, args):
     width = _clamp_dim(args.get('width'), DEFAULT_WIDTH)
     height = _clamp_dim(args.get('height'), DEFAULT_HEIGHT)
     report = getattr(ctx, 'progress', None)
+    design = getattr(ctx, 'design', None)
+    raw_focus = args.get('focus')
+    frame_bounds_cm = _parse_focus_bounds_cm(raw_focus, design) if raw_focus is not None else (_bounds_cm(design) if fit else None)
+    if raw_focus is not None:
+        fit = True
 
     orig_cam = getattr(viewport, 'camera', None)
+    saved_cam_type = _detect_camera_type(app, orig_cam)
     saved_eye = getattr(orig_cam, 'eye', None)
     saved_tgt = getattr(orig_cam, 'target', None)
     saved_up = getattr(orig_cam, 'upVector', None)
     saved_ext = getattr(orig_cam, 'viewExtents', None)
+    saved_ortho_ext = None
+    if orig_cam is not None and hasattr(orig_cam, 'getExtents'):
+        try:
+            ext_res = orig_cam.getExtents()
+            if isinstance(ext_res, tuple) and len(ext_res) == 3 and ext_res[0]:
+                saved_ortho_ext = (ext_res[1], ext_res[2])
+        except Exception:
+            pass
+    saved_persp_angle = None
+    if orig_cam is not None and hasattr(orig_cam, 'perspectiveAngle'):
+        try:
+            saved_persp_angle = orig_cam.perspectiveAngle
+        except Exception:
+            pass
     snap = (
         (getattr(saved_eye, 'x', 0.0), getattr(saved_eye, 'y', 0.0), getattr(saved_eye, 'z', 0.0)) if saved_eye else None,
         (getattr(saved_tgt, 'x', 0.0), getattr(saved_tgt, 'y', 0.0), getattr(saved_tgt, 'z', 0.0)) if saved_tgt else None,
@@ -636,7 +1056,6 @@ def capture_viewport(ctx, args):
         )
 
     # Save existing SectionAnalysis visibility if we will touch analyses
-    design = getattr(ctx, 'design', None)
     analyses = getattr(design, 'analyses', None) if (sections and design is not None) else None
     sec_analyses = getattr(analyses, 'sectionAnalyses', None) if analyses is not None else None
     saved_analyses_bulb = None
@@ -652,13 +1071,19 @@ def capture_viewport(ctx, args):
     captured_sections = []
     created_secs = []
     shot_idx = 0
+    orig_cam_mutated = False
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
             for vs in views:
                 v_lbl = vs['label']
                 if report is not None:
                     report(shot_idx, total_shots, f'Capturing {v_lbl} view')
-                _set_camera_view(viewport, vs['base'], fit=fit, turns=vs['rotate'], orig_dirs=orig_dirs)
+                if not _set_camera_view(
+                    viewport, vs['base'], fit=fit, turns=vs['rotate'], orig_dirs=orig_dirs,
+                    cam_type=saved_cam_type, bounds_cm=frame_bounds_cm, img_w=width, img_h=height,
+                    fov_y=saved_persp_angle,
+                ):
+                    orig_cam_mutated = True
                 out_path = pathlib.Path(tmp_dir) / f'view_{shot_idx}.png'
                 ok = viewport.saveAsImageFile(str(out_path), width, height)
                 if not ok or not out_path.exists():
@@ -705,7 +1130,12 @@ def capture_viewport(ctx, args):
                             sec.isLightBulbOn = True
                         except Exception:
                             pass
-                    _set_camera_view(viewport, sl['view'], fit=fit, turns=s_turns, orig_dirs=orig_dirs)
+                    if not _set_camera_view(
+                        viewport, sl['view'], fit=fit, turns=s_turns, orig_dirs=orig_dirs,
+                        cam_type=saved_cam_type, bounds_cm=frame_bounds_cm, img_w=width, img_h=height,
+                        fov_y=saved_persp_angle,
+                    ):
+                        orig_cam_mutated = True
                     out_path = pathlib.Path(tmp_dir) / f'section_{shot_idx}_{sl["axis"]}.png'
                     ok = viewport.saveAsImageFile(str(out_path), width, height)
                     if not ok or not out_path.exists():
@@ -750,22 +1180,50 @@ def capture_viewport(ctx, args):
                     vec_cls = getattr(adsk.core, 'Vector3D', None)
                 except ImportError:
                     pt_cls, vec_cls = None, None
-                if snap[0]:
-                    _assign_vec(orig_cam, 'eye', snap[0], pt_cls)
-                if snap[1]:
-                    _assign_vec(orig_cam, 'target', snap[1], pt_cls)
-                if snap[2]:
-                    _assign_vec(orig_cam, 'upVector', snap[2], vec_cls)
-                if snap[3] is not None and hasattr(orig_cam, 'viewExtents'):
-                    try:
-                        orig_cam.viewExtents = snap[3]
-                    except Exception:
-                        pass
+                # Restore the original untouched `orig_cam` directly (never a bare Camera.create() whose
+                # uninitialized extents would zoom the user's viewport into the model). Only rewrite the
+                # vector fields when a mock fallback mutated `orig_cam` in place.
+                _apply_camera_type(orig_cam, saved_cam_type)
+                if orig_cam_mutated:
+                    if snap[0]:
+                        _assign_vec(orig_cam, 'eye', snap[0], pt_cls)
+                    if snap[1]:
+                        _assign_vec(orig_cam, 'target', snap[1], pt_cls)
+                    if snap[2]:
+                        _assign_vec(orig_cam, 'upVector', snap[2], vec_cls)
+                    ortho_t, _, _ = _camera_type_enum()
+                    if saved_cam_type == ortho_t:
+                        if saved_ortho_ext is not None and hasattr(orig_cam, 'setExtents'):
+                            try:
+                                orig_cam.setExtents(saved_ortho_ext[0], saved_ortho_ext[1])
+                            except Exception:
+                                pass
+                        elif snap[3] is not None and hasattr(orig_cam, 'viewExtents'):
+                            try:
+                                orig_cam.viewExtents = snap[3]
+                            except Exception:
+                                pass
+                    elif saved_cam_type is not None:
+                        if saved_persp_angle is not None and hasattr(orig_cam, 'perspectiveAngle'):
+                            try:
+                                orig_cam.perspectiveAngle = _clean_fov_rad(saved_persp_angle)
+                            except Exception:
+                                pass
+                    elif snap[3] is not None and hasattr(orig_cam, 'viewExtents'):
+                        try:
+                            orig_cam.viewExtents = snap[3]
+                        except Exception:
+                            pass
                 if hasattr(orig_cam, 'isSmoothTransition'):
                     orig_cam.isSmoothTransition = False
                 if hasattr(orig_cam, 'isFitView'):
                     orig_cam.isFitView = False
+                prev_end_type = getattr(getattr(viewport, 'camera', None), 'cameraType', None)
                 viewport.camera = orig_cam
+                if saved_cam_type is not None and prev_end_type != saved_cam_type:
+                    _pump_ui(1)
+                    _apply_camera_type(orig_cam, saved_cam_type)
+                    viewport.camera = orig_cam
                 if hasattr(viewport, 'refresh'):
                     viewport.refresh()
             except Exception:
@@ -780,6 +1238,8 @@ def capture_viewport(ctx, args):
     }
     if captured_sections:
         out['sections'] = captured_sections
+    if raw_focus is not None:
+        out['focus'] = raw_focus
     return out
 
 

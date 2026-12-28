@@ -132,6 +132,51 @@ class Refs:
     def token(self, rid):
         return self.ids.get(rid)
 
+    def prune(self, design):
+        """Drop dead entity tokens no longer present in `design` while keeping `next` monotonic."""
+        if not self.ids or design is None:
+            return 0
+        live = set()
+        root = _get(design, 'rootComponent')
+        if root is not None:
+            t = _token(root)
+            if t:
+                live.add(t)
+            for b in _items(_get(root, 'bRepBodies')):
+                t = _token(b)
+                if t:
+                    live.add(t)
+            for sk in _items(_get(root, 'sketches')):
+                t = _token(sk)
+                if t:
+                    live.add(t)
+            for occ in _items(_get(root, 'allOccurrences')):
+                t = _token(occ)
+                if t:
+                    live.add(t)
+                comp = _get(occ, 'component')
+                if comp is not None:
+                    for b in _items(_get(comp, 'bRepBodies')):
+                        t = _token(b)
+                        if t:
+                            live.add(t)
+                    for sk in _items(_get(comp, 'sketches')):
+                        t = _token(sk)
+                        if t:
+                            live.add(t)
+        for item, _ in _timeline_items(design):
+            ent = _get(item, 'entity')
+            if ent is not None:
+                t = _token(ent)
+                if t:
+                    live.add(t)
+        dead = [rid for rid, tok in self.ids.items() if tok not in live]
+        for rid in dead:
+            tok = self.ids.pop(rid, None)
+            if tok is not None and self._by_token.get(tok) == rid:
+                self._by_token.pop(tok, None)
+        return len(dead)
+
 
 class Context:
     """What the tools work on. `selection`: entities selected in the canvas. `measure(a, b)`:
@@ -454,6 +499,8 @@ def _document_id(doc):
 def get_overview(ctx, args):
     d = ctx.design
     root = _root(ctx)
+    if len(ctx.refs.ids) > 200:
+        ctx.refs.prune(d)
     intent = _get(d, 'designIntent')
     pdoc = _get(d, 'parentDocument')
     doc = _get(pdoc, 'name')

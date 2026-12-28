@@ -599,12 +599,14 @@ def _sync_sketch_step(
     """Inspect a live Fusion `Sketch` and sync any modified offset, dimensions, or curves into `step`."""
     changed = False
     ev = _bom.Evaluator(params)
-    plane = step.get('plane', 'xy')
+    raw_plane = step.get('plane', 'xy')
+    is_face_plane = not (isinstance(raw_plane, str) and raw_plane in ('xy', 'xz', 'yz', '3d'))
 
     # 1. Check sketch offset plane if applicable
-    _, live_offset = _sketch_plane_and_offset(sk, design, unmap)
+    live_plane, live_offset = _sketch_plane_and_offset(sk, design, unmap)
+    plane = live_plane if is_face_plane else raw_plane
     old_offset = step.get('offset')
-    if live_offset is not None:
+    if not is_face_plane and live_offset is not None:
         if old_offset is None or not _same_expr_or_val(old_offset, str(live_offset), ev, 'mm'):
             # Also check numeric evaluation in case old_offset is a parameter whose value matches live_offset
             old_num = _eval_num(old_offset, ev) if old_offset is not None else 0.0

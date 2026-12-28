@@ -346,7 +346,8 @@
       let name = 'Design JSON';
       try {
         const d = JSON.parse(t.text);
-        steps = plural((d.timeline || []).length, 'step');
+        const nSteps = typeof d.steps === 'number' ? d.steps : (d.timeline || []).length;
+        steps = plural(nSteps, 'step');
         if (d.name) name = String(d.name).replace(/_/g, ' ');
       } catch (e) { steps = 'not valid JSON'; }
       return h('div', { class: 'msg-user', 'data-turn': t.id },

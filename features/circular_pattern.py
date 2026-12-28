@@ -32,7 +32,7 @@ def _axis_through(root, plane, to_world, center, name, ex, cm):
 
         point = sk.sketchPoints.add(pt(cm(center[0]), cm(center[1])))
         h.place_points(sk, [point], [center], [], ex, cm, pt)
-        h.try_call(setattr, sk, 'isVisible', False)
+        h.hide(sk)
         points.append(point)
     ai = root.constructionAxes.createInput()
     ai.setByTwoPoints(points[0], points[1])
@@ -48,6 +48,7 @@ class CircularPatternFeature(BaseFeature):
     fusion_kind = 'CircularPattern'
     schema = {
         'feature': {'type': 'string'},
+        'features': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1},
         'axis': JS_AXIS,
         'center': JS_CENTER,
         'quantity': JS_LEN,
@@ -55,7 +56,7 @@ class CircularPatternFeature(BaseFeature):
     }
     prompt = (
         'Circular Pattern:\n'
-        '   {"op": "circular_pattern", "feature": feature_id (optional), "axis": "z", '
+        '   {"op": "circular_pattern", "feature": feature_id (or "features": [id1, id2, ...], optional), "axis": "z", '
         '"center": [a, b] (optional, default [0, 0]), "quantity": count, "angle": "360 deg"}\n'
         '   The axis passes through "center" ([x, y] for "z", [y, z] for "x", [x, z] for "y"). '
         'Set it whenever the patterned part is not centered on the origin.'
@@ -76,19 +77,35 @@ class CircularPatternFeature(BaseFeature):
             raise ValueError(f'{where}: axis must be one of {AXES}')
         if 'center' in step:
             h.xy(step['center'], f'{where}.center')
+        if 'feature' in step and 'features' in step:
+            raise ValueError(f'{where}: use either "feature" or "features", not both')
         if 'feature' in step and step['feature'] not in ctx.features:
             raise ValueError(f'{where}: feature {step["feature"]!r} not found in previous features')
+        if 'features' in step:
+            fids = step['features']
+            if not isinstance(fids, list) or not fids:
+                raise ValueError(f'{where}: features must be a non-empty list of feature ids')
+            for fid in fids:
+                if not isinstance(fid, str) or fid not in ctx.features:
+                    raise ValueError(f'{where}: feature {fid!r} not found in previous features')
         if 'id' in step:
             ctx.features.add(step['id'])
 
     def execute(self, step, ctx):
         import adsk.core
 
-        target_feat = ctx.features.get(step['feature']) if 'feature' in step else ctx.last_feature
-        if not target_feat:
-            raise ValueError('no target feature found for circular_pattern')
         input_entities = adsk.core.ObjectCollection.create()
-        input_entities.add(target_feat)
+        if 'features' in step:
+            for fid in step['features']:
+                f_obj = ctx.features.get(fid)
+                if not f_obj:
+                    raise ValueError(f'feature {fid!r} not found for circular_pattern')
+                input_entities.add(f_obj)
+        else:
+            target_feat = ctx.features.get(step['feature']) if 'feature' in step else ctx.last_feature
+            if not target_feat:
+                raise ValueError('no target feature found for circular_pattern')
+            input_entities.add(target_feat)
         circ_patterns = ctx.root.features.circularPatternFeatures
         axis_name = step.get('axis', 'z').lower()
         center = step.get('center')
@@ -110,7 +127,8 @@ class CircularPatternFeature(BaseFeature):
         ctx.add_feature(step, feat, default_id=f'_circ_pat_{ctx.index}')
 
     def pattern_copies(self, step, fid, ev):
-        if step.get('feature') != fid:
+        fids = step.get('features') or ([step['feature']] if 'feature' in step else ())
+        if fid not in fids:
             return 1
         return max(round(ev(step.get('quantity', 1))), 1)
 
@@ -155,10 +173,11 @@ class CircularPatternFeature(BaseFeature):
             'angle': ctx.clean_expr(ctx.unmap(a_expr), 'deg'),
         }
         in_ents = ctx.items(ctx.get(entity, 'inputEntities'))
-        if in_ents:
-            ref = ctx.lookup_feature_id(in_ents[0])
-            if ref:
-                step_cp['feature'] = ref
+        refs = [r for r in (ctx.lookup_feature_id(e) for e in in_ents) if r]
+        if len(refs) == 1:
+            step_cp['feature'] = refs[0]
+        elif len(refs) > 1:
+            step_cp['features'] = refs
         fid = ctx.slug_id(ctx.get(entity, 'name') or 'circ_pattern', 'circ_pattern', False)
         ctx.register_id(entity, fid, False)
         return [step_cp]

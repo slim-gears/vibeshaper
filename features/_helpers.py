@@ -1,5 +1,5 @@
 """Shared geometry selectors, validation checks, and sketch point-placement helpers."""
-from .base import AXES, JS_AXIS
+from .base import AXES, JS_AXIS, JS_LEN, PLANES
 
 EDGE_SELECTORS = ('vertical', 'top', 'bottom', 'circular', 'all')
 FACE_SELECTORS = ('top', 'bottom', 'none', 'all')
@@ -31,6 +31,28 @@ JS_FACES = {'anyOf': [
         'surface': {'enum': list(FACE_SURFACE_FILTERS)},
         'normal': {'enum': list(FACE_NORMALS)},
         'at': {'enum': ['top', 'bottom']},
+    }},
+]}
+
+JS_PLANE_OR_FACE = {'anyOf': [
+    {'enum': list(PLANES) + [s for s in FACE_SELECTORS if s not in ('none', 'all')]},
+    JS_FACES['anyOf'][1],
+]}
+
+PROFILE_SHORTCUTS = ('all', 'largest', 'smallest')
+PROFILE_SELECTOR_KEYS = ('include', 'within', 'exclude', 'at')
+
+JS_PROFILES = {'anyOf': [
+    {'type': 'string'},
+    {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1},
+    {'type': 'object', 'properties': {
+        'include': {'type': ['string', 'array'], 'items': {'type': 'string'}},
+        'within': {'type': ['string', 'array'], 'items': {'type': 'string'}},
+        'exclude': {'type': ['string', 'array'], 'items': {'type': 'string'}},
+        'at': {'anyOf': [
+            {'type': 'array', 'items': JS_LEN, 'minItems': 2, 'maxItems': 2},
+            {'type': 'array', 'items': {'type': 'array', 'items': JS_LEN, 'minItems': 2, 'maxItems': 2}, 'minItems': 1},
+        ]},
     }},
 ]}
 
@@ -121,6 +143,67 @@ def check_faces(faces, where, features, allow_none=False):
         raise ValueError(f'{where}: faces.normal must be one of {FACE_NORMALS}')
     if 'at' in faces and faces['at'] not in ('top', 'bottom'):
         raise ValueError(f'{where}: faces.at must be "top" or "bottom"')
+
+
+def check_plane_or_face(spec, where, features, field='plane'):
+    """Validate a base plane ("xy"|"xz"|"yz") or single-target face selector."""
+    if isinstance(spec, str) and spec.lower() in PLANES:
+        return
+    if spec == 'all':
+        raise ValueError(f'{where}: {field} cannot be "all"; specify a base plane or single face selector')
+    check_faces(spec, f'{where}.{field}', features, allow_none=False)
+
+
+def check_profiles(sel, where, ent_ids):
+    """Validate a sketch profile selector (`profiles`) against the entity IDs defined in the sketch."""
+    if sel is None or sel in PROFILE_SHORTCUTS:
+        return
+    if isinstance(sel, str):
+        if sel not in ent_ids:
+            raise ValueError(
+                f'{where}: profiles refers to unknown sketch entity {sel!r}; '
+                f'give the sketch entity an "id" or use one of {PROFILE_SHORTCUTS}'
+            )
+        return
+    if isinstance(sel, list):
+        if not sel:
+            raise ValueError(f'{where}: profiles list must not be empty')
+        for item in sel:
+            if not isinstance(item, str) or item not in ent_ids:
+                raise ValueError(f'{where}: profiles refers to unknown sketch entity {item!r}')
+        return
+    if isinstance(sel, dict):
+        extra = [k for k in sel if k not in PROFILE_SELECTOR_KEYS]
+        if extra:
+            raise ValueError(f'{where}: unknown profiles keys {extra}; allowed: {PROFILE_SELECTOR_KEYS}')
+        if not any(k in sel for k in ('include', 'within', 'at')):
+            raise ValueError(f'{where}: profiles object needs at least one of "include", "within", or "at"')
+        for key in ('include', 'within', 'exclude'):
+            if key in sel:
+                vals = [sel[key]] if isinstance(sel[key], str) else sel[key]
+                if not isinstance(vals, list) or not vals:
+                    raise ValueError(f'{where}: profiles.{key} must be an entity id or non-empty list of ids')
+                for eid in vals:
+                    if not isinstance(eid, str) or eid not in ent_ids:
+                        raise ValueError(f'{where}: profiles.{key} refers to unknown sketch entity {eid!r}')
+        if 'at' in sel:
+            at = sel['at']
+            if isinstance(at, list) and len(at) == 2 and all(isinstance(x, (str, int, float)) and not isinstance(x, bool) for x in at):
+                pass
+            elif isinstance(at, list) and at and all(isinstance(p, list) for p in at):
+                for j, p in enumerate(at):
+                    xy(p, f'{where}.profiles.at[{j}]')
+            else:
+                raise ValueError(f'{where}: profiles.at must be [x, y] or [[x, y], ...]')
+        return
+    raise ValueError(f'{where}: profiles must be "all", "largest", "smallest", an entity id, a list of ids, or an object')
+
+
+def profile_needs_live_sketch(sel):
+    """True when `profiles` selector requires live sketch entity/coord maps (entity IDs, within/exclude, or at)."""
+    if sel is None:
+        return False
+    return not (isinstance(sel, str) and sel in PROFILE_SHORTCUTS)
 
 
 def get_body(root, target, features):
@@ -366,12 +449,313 @@ def select_faces(body, sel, features=None):
     return matched
 
 
+def face_normal(face):
+    """Return unit normal (nx, ny, nz) of a face, or None if unavailable."""
+    normal = None
+    try:
+        ev = getattr(face, 'evaluator', None)
+        pt = getattr(face, 'pointOnFace', None)
+        if ev is not None and pt is not None:
+            _, normal = ev.getNormalAtPoint(pt)
+    except Exception:
+        normal = None
+    if normal is None:
+        normal = getattr(getattr(face, 'geometry', None), 'normal', None)
+    if normal is None:
+        return None
+    nx, ny, nz = float(normal.x), float(normal.y), float(normal.z)
+    mag = (nx * nx + ny * ny + nz * nz) ** 0.5
+    if mag < 1e-9:
+        return None
+    return (nx / mag, ny / mag, nz / mag)
+
+
+def _face_plane_sig(face, st_map):
+    """Return canonical (nx, ny, nz, d) for a planar face (sign-normalized), or None."""
+    if _surface_type_code(face) != st_map['plane']:
+        return None
+    n = face_normal(face)
+    if n is None:
+        return None
+    pt = getattr(face, 'pointOnFace', None) or getattr(getattr(face, 'geometry', None), 'origin', None)
+    if pt is None:
+        return None
+    nx, ny, nz = n
+    d = nx * float(pt.x) + ny * float(pt.y) + nz * float(pt.z)
+    # Canonicalize sign so opposing normals of coplanar faces still compare equal
+    for c in (nx, ny, nz):
+        if abs(c) > 1e-6:
+            if c < 0:
+                nx, ny, nz, d = -nx, -ny, -nz, -d
+            break
+    return (nx, ny, nz, d)
+
+
+def axis_plane_from_normal(n):
+    """Map an axis-aligned normal (nx, ny, nz) to 'xy'|'xz'|'yz', or None if tilted."""
+    if n is None:
+        return None
+    nx, ny, nz = abs(n[0]), abs(n[1]), abs(n[2])
+    if nz > 0.99:
+        return 'xy'
+    if ny > 0.99:
+        return 'xz'
+    if nx > 0.99:
+        return 'yz'
+    return None
+
+
+def resolve_plane_or_face(spec, ctx, target=None, planar_only=False, field='to'):
+    """Resolve a base plane ('xy'|'xz'|'yz') or face selector into a single Fusion plane/face entity."""
+    if isinstance(spec, str) and spec.lower() in ctx.base_planes:
+        return ctx.base_planes[spec.lower()]
+    need_body = not (isinstance(spec, dict) and 'feature' in spec)
+    body = get_body(ctx.root, target, ctx.features) if (need_body or target) else None
+    faces = select_faces(body, spec, ctx.features)
+    st_map = _surface_constants()
+    if planar_only:
+        faces = [f for f in faces if _surface_type_code(f) == st_map['plane']]
+    if not faces:
+        kind = 'planar face' if planar_only else 'face'
+        raise ValueError(f'{field}: no {kind} matched selector {spec!r}')
+    if len(faces) == 1:
+        return faces[0]
+    # Allow split coplanar planar faces (e.g. a top face split by a groove) by picking the largest piece.
+    sigs = [_face_plane_sig(f, st_map) for f in faces]
+    if all(s is not None for s in sigs):
+        s0 = sigs[0]
+        if all(
+            abs(s[0] - s0[0]) < 1e-3 and abs(s[1] - s0[1]) < 1e-3
+            and abs(s[2] - s0[2]) < 1e-3 and abs(s[3] - s0[3]) < 1e-3
+            for s in sigs[1:]
+        ):
+            return max(faces, key=lambda f: float(getattr(f, 'area', 0) or 0))
+    raise ValueError(
+        f'{field}: selector {spec!r} matched {len(faces)} distinct faces; '
+        f'narrow it with feature/faces/normal/at'
+    )
+
+
+def offset_plane(root, plane_or_face, offset_expr):
+    """Create and hide a ConstructionPlane offset from `plane_or_face` by `offset_expr`."""
+    import adsk.core
+
+    pi = root.constructionPlanes.createInput()
+    pi.setByOffset(plane_or_face, adsk.core.ValueInput.createByString(offset_expr))
+    cp = root.constructionPlanes.add(pi)
+    hide(cp)
+    return cp
+
+
+def _entity_curves(ent_map, eid):
+    """Return list of sketch curve objects registered under `eid` in `ent_map`."""
+    if not ent_map or eid not in ent_map:
+        return []
+    return as_list(ent_map[eid])
+
+
+def _same_entity(a, b):
+    if a is b:
+        return True
+    try:
+        if a == b:
+            return True
+    except Exception:
+        pass
+    ta = getattr(a, 'entityToken', None)
+    tb = getattr(b, 'entityToken', None)
+    return bool(ta and tb and ta == tb)
+
+
+def _profile_outer_entities(prof):
+    """Return sketch entities forming a profile's outer loop."""
+    loops = getattr(prof, 'profileLoops', None)
+    if loops is None:
+        return []
+    out = []
+    for k in range(getattr(loops, 'count', 0)):
+        lp = loops.item(k)
+        if getattr(lp, 'isOuter', True):
+            curves = getattr(lp, 'profileCurves', None)
+            for j in range(getattr(curves, 'count', 0)):
+                se = getattr(curves.item(j), 'sketchEntity', None)
+                if se is not None:
+                    out.append(se)
+    return out
+
+
+def _profile_area(prof):
+    try:
+        ap = prof.areaProperties()
+        if ap is not None and hasattr(ap, 'area'):
+            return float(ap.area)
+    except Exception:
+        pass
+    bb = getattr(prof, 'boundingBox', None)
+    if bb is not None:
+        p0, p1 = getattr(bb, 'minPoint', None), getattr(bb, 'maxPoint', None)
+        if p0 is not None and p1 is not None:
+            dx, dy, dz = abs(p1.x - p0.x), abs(p1.y - p0.y), abs(p1.z - p0.z)
+            dims = sorted((dx, dy, dz), reverse=True)
+            return dims[0] * dims[1]
+    return 0.0
+
+
+def _profile_bb_2d(prof, sk):
+    """Return `(x0, y0, x1, y1)` of `prof` in sketch-space (cm), or None."""
+    bb = getattr(prof, 'boundingBox', None)
+    if bb is None:
+        return None
+    p0, p1 = getattr(bb, 'minPoint', None), getattr(bb, 'maxPoint', None)
+    if p0 is None or p1 is None:
+        return None
+    # Fusion Profile.boundingBox is in sketch space; if a model-space box is ever returned, fall back cleanly.
+    return (min(p0.x, p1.x), min(p0.y, p1.y), max(p0.x, p1.x), max(p0.y, p1.y))
+
+
+def _bb_contains_pt(bb2, x, y, tol=1e-4):
+    return bb2 is not None and (bb2[0] - tol <= x <= bb2[2] + tol) and (bb2[1] - tol <= y <= bb2[3] + tol)
+
+
+def _bb_contains_bb(outer_bb, inner_bb, tol=1e-4):
+    if outer_bb is None or inner_bb is None:
+        return False
+    return (
+        outer_bb[0] - tol <= inner_bb[0]
+        and outer_bb[1] - tol <= inner_bb[1]
+        and inner_bb[2] <= outer_bb[2] + tol
+        and inner_bb[3] <= outer_bb[3] + tol
+    )
+
+
+def _profile_contains_sketch_pt(prof, sk, pt_sk):
+    """True when 2D sketch-space point `pt_sk` lies inside `prof`."""
+    bb2 = _profile_bb_2d(prof, sk)
+    if bb2 is not None and not _bb_contains_pt(bb2, pt_sk.x, pt_sk.y):
+        return False
+    face = getattr(prof, 'face', None)
+    if face is not None and hasattr(face, 'evaluator'):
+        try:
+            # Project sketch point into model space if sketchToModelSpace exists
+            wpt = sk.sketchToModelSpace(pt_sk) if hasattr(sk, 'sketchToModelSpace') else pt_sk
+            ok, uv = face.evaluator.getParameterAtPoint(wpt)
+            if ok and hasattr(face.evaluator, 'isParameterOnFace'):
+                return bool(face.evaluator.isParameterOnFace(uv))
+        except Exception:
+            pass
+    return bb2 is not None
+
+
+def select_profiles(sk, sel, sketch_id, ctx, single_as_item=False):
+    """Select one or more Fusion `Profile` objects from `sk` according to DSL `profiles` selector.
+
+    Returns an `adsk.core.ObjectCollection` of matched profiles (or the single `Profile` when
+    `single_as_item=True` and exactly one profile matched). Raises ValueError if none match.
+    """
+    import adsk.core
+
+    n = sk.profiles.count
+    if n == 0:
+        raise ValueError(f'sketch {sketch_id!r} has no closed profiles')
+    all_profs = [sk.profiles.item(k) for k in range(n)]
+
+    if sel is None or sel == 'all':
+        matched = all_profs
+    elif sel == 'largest':
+        matched = [max(all_profs, key=_profile_area)]
+    elif sel == 'smallest':
+        matched = [min(all_profs, key=_profile_area)]
+    else:
+        ent_map = (getattr(ctx, 'sketch_entities', None) or {}).get(sketch_id) or {}
+        pt_fn = (getattr(ctx, 'sketch_pt_fns', None) or {}).get(sketch_id)
+
+        def _match_by_ids(id_list):
+            target_curves = []
+            for eid in id_list:
+                target_curves.extend(_entity_curves(ent_map, eid))
+            if not target_curves:
+                return []
+            # 1. Exact outer-loop match: every curve of the profile's outer loop belongs to `target_curves`
+            exact = []
+            partial = []
+            for p in all_profs:
+                o_ents = _profile_outer_entities(p)
+                if not o_ents:
+                    continue
+                hits = sum(1 for se in o_ents if any(_same_entity(se, tc) for tc in target_curves))
+                if hits == len(o_ents):
+                    exact.append(p)
+                elif hits > 0:
+                    partial.append(p)
+            return exact if exact else partial
+
+        matched = []
+        if isinstance(sel, str):
+            matched = _match_by_ids([sel])
+        elif isinstance(sel, list):
+            for eid in sel:
+                for p in _match_by_ids([eid]):
+                    if not any(_same_entity(p, m) for m in matched):
+                        matched.append(p)
+        elif isinstance(sel, dict):
+            if 'include' in sel:
+                inc = [sel['include']] if isinstance(sel['include'], str) else list(sel['include'])
+                for eid in inc:
+                    for p in _match_by_ids([eid]):
+                        if not any(_same_entity(p, m) for m in matched):
+                            matched.append(p)
+            if 'within' in sel:
+                w_ids = [sel['within']] if isinstance(sel['within'], str) else list(sel['within'])
+                anchors = []
+                for eid in w_ids:
+                    anchors.extend(_match_by_ids([eid]))
+                for anc in anchors:
+                    abb = _profile_bb_2d(anc, sk)
+                    for p in all_profs:
+                        if _same_entity(p, anc) or _bb_contains_bb(abb, _profile_bb_2d(p, sk)):
+                            if not any(_same_entity(p, m) for m in matched):
+                                matched.append(p)
+            if 'at' in sel:
+                raw_at = sel['at']
+                pts_dsl = [raw_at] if (isinstance(raw_at, list) and len(raw_at) == 2 and not isinstance(raw_at[0], list)) else list(raw_at)
+                for p_dsl in pts_dsl:
+                    ax, ay = ctx.cm(p_dsl[0]), ctx.cm(p_dsl[1])
+                    sk_pt = pt_fn(ax, ay) if pt_fn is not None else adsk.core.Point3D.create(ax, ay, 0)
+                    containing = [p for p in all_profs if _profile_contains_sketch_pt(p, sk, sk_pt)]
+                    if containing:
+                        # Pick the tightest (smallest-area) profile containing the point so inner holes win over outer ring
+                        best = min(containing, key=_profile_area)
+                        if not any(_same_entity(best, m) for m in matched):
+                            matched.append(best)
+            if 'exclude' in sel:
+                exc_ids = [sel['exclude']] if isinstance(sel['exclude'], str) else list(sel['exclude'])
+                excluded = []
+                for eid in exc_ids:
+                    excluded.extend(_match_by_ids([eid]))
+                matched = [p for p in matched if not any(_same_entity(p, ex) for ex in excluded)]
+
+    if not matched:
+        raise ValueError(f'sketch {sketch_id!r}: no closed profiles matched selector {sel!r}')
+    if single_as_item and len(matched) == 1:
+        return matched[0]
+    col = adsk.core.ObjectCollection.create()
+    for p in matched:
+        col.add(p)
+    return col
+
+
 def try_call(fn, *args):
     try:
         fn(*args)
         return True
     except Exception:
         return False
+
+
+def hide(obj):
+    """Hide a Fusion sketch or construction entity cleanly in the viewport."""
+    try_call(setattr, obj, 'isLightBulbOn', False)
+    try_call(setattr, obj, 'isVisible', False)
 
 
 def as_list(got):

@@ -18,6 +18,7 @@ class EntityDrawContext:
     cm: Callable
     pt: Callable
     ent_map: Optional[Dict[str, Any]] = None
+    build_ctx: Any = None
 
     def place(self, points, coords, links=()) -> None:
         h.place_points(self.sk, points, coords, list(links), self.ex, self.cm, self.pt)
@@ -50,6 +51,10 @@ class BaseEntity:
     def validate(self, entity: Dict[str, Any], where: str, ent_ids: Set[str]) -> None:
         """Raise ValueError (mentioning `where`) when the entity is invalid."""
 
+    def validate_with_ctx(self, entity: Dict[str, Any], where: str, ent_ids: Set[str], val_ctx: Any = None) -> None:
+        """Timeline-aware validation hook; defaults to `validate(entity, where, ent_ids)`."""
+        self.validate(entity, where, ent_ids)
+
     def point_dims(self, entity: Dict[str, Any]):
         """Coordinate tuple lengths (2 or 3) of all points in `entity`."""
         dims = set()
@@ -64,6 +69,10 @@ class BaseEntity:
                         if isinstance(sub, dict):
                             dims |= self.point_dims(sub)
         return dims
+
+    def required_live_sketches(self, entity: Dict[str, Any]):
+        """Earlier sketch IDs whose live entity maps are needed to draw this entity in a delta suffix."""
+        return set()
 
     def draw(self, sk: Any, entity: Dict[str, Any], ctx: EntityDrawContext) -> None:
         """Draw the entity onto `sk` and constrain its points via `ctx`."""

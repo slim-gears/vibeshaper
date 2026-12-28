@@ -6,8 +6,8 @@ VibeShaper is an Autodesk Fusion add-in that turns a chat with an AI model into 
 
 Each rule has a reason. When a situation isn't covered, follow the reason.
 
-1. **Extend, don't modify.** New behaviour goes in through an extension point: a plugin behind an interface. If a change would make the core know about one particular plugin (its name, its settings, a special case for it), add or widen the interface instead, and let plugins report what they can do.
-   *Why:* the core stays stable, and features can be added or removed without touching each other.
+1. **Extend, don't modify—keep the core lean on bug fixes too.** New behaviour *and bug fixes* respect plugin boundaries. Put plugin-specific behaviour behind an extension point (`features/`, `features/entities/`, `joints/`, `shapes/`, `providers/`, `tools/`, `services/`). Never leak plugin names, field assumptions, or per-plugin workarounds into `dsl.py`, `VibeShaper.py`, `sync.py`, `bom.py`, or a registry's `__init__.py`; if the core needs a new capability from plugins, widen the `base.py` interface with a neutral default instead.
+   *Why:* the core stays small and stable, and plugins stay independently replaceable and testable.
 
 2. **Each part owns only its own data.** A plugin sees what it needs and nothing else. Storage, threading and the UI belong to the host code that calls it.
    *Why:* parts stay replaceable and can be tested on their own.
@@ -15,8 +15,8 @@ Each rule has a reason. When a situation isn't covered, follow the reason.
 3. **Keep one source for each fact.** Don't copy a value that can be derived (versions, generated files, lists that mirror the code). Derive it at build or run time.
    *Why:* copies drift out of date.
 
-4. **Every behaviour change comes with a test that runs without the host application.** If code can't be tested that way, put a thin layer between it and the host that the tests can replace.
-   *Why:* CI is the only reviewer every contributor shares, human or agent.
+4. **Reproduce bugs in a failing unit test first, and test every behaviour change without the host.** For any reported bug, first write a focused test in `test_dsl.py` that reproduces the failure on the unfixed code and observe it fail for the right reason; only then apply the fix and verify it passes. If code can't be tested headless, put a thin replaceable boundary between it and Fusion.
+   *Why:* a red-to-green reproduction proves the root cause is real and guarantees the fix actually prevents regressions in CI.
 
 5. **Enforce important rules with tests, not just words.** When you introduce a rule that matters, add a check that fails when it's broken.
    *Why:* written rules get forgotten; failing tests don't.

@@ -406,6 +406,67 @@ def _design():
     return d
 
 
+def _read_store_attrs(design):
+    """Read VibeShaper's chat store JSON from Fusion document attributes (plain, compressed, or chunked).
+
+    Returns `(json_text, needs_compact)` where `needs_compact` is True if any raw attribute
+    exceeds `chat.ATTR_CHUNK_MAX` (e.g. a legacy uncompressed >256 KiB attribute near Fusion's
+    2 MiB `SegmentSaver` limit).
+    """
+    attrs = design.attributes
+    head_attr = attrs.itemByName(ATTR_GROUP, ATTR_NAME)
+    if not head_attr or not head_attr.value:
+        return '', False
+    head = head_attr.value
+    needs_compact = len(head.encode('utf-8')) > chat.ATTR_CHUNK_MAX
+    chunks = [head]
+    if head.startswith(chat._CHUNK_PREFIX):
+        try:
+            n = int(head[len(chat._CHUNK_PREFIX):].split(':', 1)[0])
+        except Exception:
+            n = 1
+        for idx in range(1, n):
+            part = attrs.itemByName(ATTR_GROUP, f'{ATTR_NAME}.{idx}')
+            if part is None:
+                return '', False
+            val = part.value or ''
+            if len(val.encode('utf-8')) > chat.ATTR_CHUNK_MAX:
+                needs_compact = True
+            chunks.append(val)
+    return chat.decode_storage(chunks), needs_compact
+
+
+def _write_store_attrs(design, payload, has_chats):
+    """Write `payload` into Fusion document attributes, compressing & chunking <= 256 KiB each."""
+    attrs = design.attributes
+    chunks = chat.encode_storage(payload) if (has_chats or attrs.itemByName(ATTR_GROUP, ATTR_NAME)) else []
+    if not chunks:
+        return
+    for idx, chunk in enumerate(chunks):
+        name = ATTR_NAME if idx == 0 else f'{ATTR_NAME}.{idx}'
+        attr = attrs.itemByName(ATTR_GROUP, name)
+        if attr:
+            if attr.value != chunk:
+                attr.value = chunk
+        else:
+            attrs.add(ATTR_GROUP, name, chunk)
+    # Remove any leftover higher-index chunks from an earlier larger save
+    idx = len(chunks)
+    while True:
+        stale = attrs.itemByName(ATTR_GROUP, f'{ATTR_NAME}.{idx}')
+        if stale is None:
+            break
+        try:
+            stale.deleteMe()
+        except Exception:
+            try:
+                stale.value = ''
+            except Exception:
+                pass
+            break
+        idx += 1
+
+
 def _store(reload=False):
     if _ctx['store'] is not None and not reload:
         return _ctx['store']
@@ -413,18 +474,81 @@ def _store(reload=False):
     if not design:
         _ctx['store'] = None
         return None
-    text = ''
+    text, needs_compact = '', False
     try:
-        attr = design.attributes.itemByName(ATTR_GROUP, ATTR_NAME)
-        text = attr.value if attr else ''
+        text, needs_compact = _read_store_attrs(design)
     except Exception as e:
         _log(f'VibeShaper: could not read saved chats: {e}')
     _ctx['store'] = chat.ChatStore.from_json(text)
+    if needs_compact:
+        _save_store_later()
     return _ctx['store']
+
+
+_in_build = False
+_deferred_save = False
+
+
+def _defer_autosave():
+    """Temporarily push out Fusion's background recovery/auto-versioning timers during a build.
+
+    Fusion's 5-minute crash-recovery AutoSave can otherwise interrupt long (>5 min) builds via
+    `adsk.doEvents()` and corrupt in-flight B-Rep segments (`Ns::SegmentSaver::save`).
+    Returns saved preference values to pass back to `_restore_autosave()` in `finally:`.
+    """
+    saved = {}
+    try:
+        gp = getattr(getattr(_app(), 'preferences', None), 'generalPreferences', None)
+        if gp is None:
+            return saved
+        if hasattr(gp, 'automaticRecoveryBackupInterval'):
+            try:
+                prev_iv = gp.automaticRecoveryBackupInterval
+                if isinstance(prev_iv, int) and prev_iv < 120:
+                    gp.automaticRecoveryBackupInterval = 120
+                    saved['interval'] = prev_iv
+            except Exception:
+                pass
+        if hasattr(gp, 'isAutomaticVersioningEnabled'):
+            try:
+                prev_av = gp.isAutomaticVersioningEnabled
+                if prev_av is True:
+                    gp.isAutomaticVersioningEnabled = False
+                    saved['auto_ver'] = prev_av
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return saved
+
+
+def _restore_autosave(saved):
+    if not saved:
+        return
+    try:
+        gp = getattr(getattr(_app(), 'preferences', None), 'generalPreferences', None)
+        if gp is None:
+            return
+        if 'interval' in saved:
+            try:
+                gp.automaticRecoveryBackupInterval = saved['interval']
+            except Exception:
+                pass
+        if 'auto_ver' in saved:
+            try:
+                gp.isAutomaticVersioningEnabled = saved['auto_ver']
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 def _save_store_later():
     """Save after the current command finishes, so a rolled-back build can't undo the save."""
+    global _deferred_save
+    if _in_build:
+        _deferred_save = True
+        return
     try:
         _app().fireCustomEvent(SAVE_EVENT_ID, '')
     except Exception:
@@ -433,6 +557,10 @@ def _save_store_later():
 
 class _SaveLater(adsk.core.CustomEventHandler):
     def notify(self, args):
+        global _deferred_save
+        if _in_build:
+            _deferred_save = True
+            return
         _save_store()
 
 
@@ -453,12 +581,7 @@ def _save_store():
         return
     try:
         payload = store.to_json()
-        attr = design.attributes.itemByName(ATTR_GROUP, ATTR_NAME)
-        if attr:
-            if attr.value != payload:
-                attr.value = payload
-        elif store.chats:
-            design.attributes.add(ATTR_GROUP, ATTR_NAME, payload)
+        _write_store_attrs(design, payload, bool(store.chats))
     except Exception as e:
         _log(f'VibeShaper: could not save chats in the design: {e}')
 
@@ -970,9 +1093,9 @@ def _doc_chats_summary(doc, active_doc, active_store):
                         des = p
                         break
             if des is not None:
-                attr = des.attributes.itemByName(ATTR_GROUP, ATTR_NAME)
-                if attr and attr.value:
-                    st = chat.ChatStore.from_json(attr.value)
+                raw_text, _ = _read_store_attrs(des)
+                if raw_text:
+                    st = chat.ChatStore.from_json(raw_text)
         except Exception:
             st = None
     if not st:
@@ -1130,6 +1253,9 @@ def _handle_service_op(op, payload, slot):
         kit = toolbox.owner(name, local_kits)
         if not kit:
             return {'error': f'There is no tool called "{name}".'}, False
+        if _in_build:
+            res = toolbox.run(kit, name, targs, _tool_context(kit, design, store, progress=None))
+            return res, False
         prog = _dialog_progress(heading='VibeShaper — Inspecting', slot=slot, force_dialog=True)
         try:
             res = toolbox.run(kit, name, targs, _tool_context(kit, design, store, progress=prog))
@@ -1538,7 +1664,10 @@ class _BuildExecute(adsk.core.CommandEventHandler):
         _job['build_failed_handled'] = False
         stage = 'place'
         occ = None
+        global _in_build, _deferred_save
         progress = _build_progress(c, t, job_id, title=_component_name(c, d))
+        _in_build = True
+        _autosave_saved = _defer_autosave()
         try:
             design = _design()
             prev = _live_version(c, design)
@@ -1556,6 +1685,23 @@ class _BuildExecute(adsk.core.CommandEventHandler):
                 except dsl.ComponentsNotAllowed:
                     _log('VibeShaper: this document holds one component; building as new bodies')
             n = (c.versions[-1]['n'] + 1) if c.versions else 1
+            store = _store()
+            other_chat_params = {
+                p for ch in store.chats if ch.id != c.id
+                for vr in ch.versions for p in (vr.get('param_map') or {}).values()
+            }
+            hist_chat_params = []
+            _seen_hp = set()
+            for vr in c.versions:
+                for p in (vr.get('param_map') or {}).values():
+                    if p not in other_chat_params and p not in _seen_hp:
+                        _seen_hp.add(p)
+                        hist_chat_params.append(p)
+            if _job.get('replace'):
+                prev_pvals = set((prev.get('param_map') or {}).values()) if prev else set()
+                orphan_params = [p for p in hist_chat_params if p not in prev_pvals]
+                if orphan_params:
+                    dsl.delete_user_params(design, orphan_params)
             info = None
             can_delta = (
                 _job.get('replace') and prev and not _job.get('force_rebuild')
@@ -1574,15 +1720,25 @@ class _BuildExecute(adsk.core.CommandEventHandler):
                 stage = 'replace'
                 if _job.get('replace') and prev:
                     progress(0, 1, f'Removing v{prev["n"]}')
-                    removed = dsl.delete_version(design, prev['group_name'], list(prev.get('param_map', {}).values()),
+                    del_params = list(prev.get('param_map', {}).values()) + [
+                        p for p in hist_chat_params if p not in set((prev.get('param_map') or {}).values())
+                    ]
+                    removed = dsl.delete_version(design, prev['group_name'], del_params,
                                                  prev.get('occurrences', []), prev.get('synced_tokens', ()),
                                                  progress=progress)
+                    if c.group_name(n) != prev['group_name']:
+                        dsl.delete_version(design, c.group_name(n), (), (), ())
                     if removed:
                         replaced = prev['n']
                     if removed == 'suppressed':
                         _log(f'VibeShaper: Fusion would not delete v{prev["n"]}; suppressed it instead')
                 stage = 'build'
                 info = dsl.execute(design, d, group_name=c.group_name(n), comp=comp, progress=progress)
+            if _job.get('replace') and hist_chat_params:
+                active_pvals = set((info.get('param_map') or {}).values())
+                stale_params = [p for p in hist_chat_params if p not in active_pvals]
+                if stale_params:
+                    dsl.delete_user_params(design, stale_params)
             if _job.get('id') != job_id:
                 raise InterruptedError('Build stopped')
         except InterruptedError:
@@ -1611,6 +1767,11 @@ class _BuildExecute(adsk.core.CommandEventHandler):
             return
         finally:
             progress.close()
+            _restore_autosave(_autosave_saved)
+            _in_build = False
+            if _deferred_save:
+                _deferred_save = False
+                _save_store_later()
 
         source = {'model': 'model', 'json': 'json', 'restore': 'restore'}.get(t.get('kind'), 'model')
         if occ is not None:
@@ -2320,6 +2481,17 @@ class _DocumentActivated(adsk.core.DocumentEventHandler):
             _log('VibeShaper: document switch error\n' + traceback.format_exc())
 
 
+class _DocumentSaving(adsk.core.DocumentEventHandler):
+    """Block background/manual saves from racing an open VibeShaper build transaction."""
+    def notify(self, args):
+        if _in_build:
+            try:
+                args.isOperationCancelled = True
+                args.cancelReason = 'VibeShaper build in progress; wait for build to finish before saving.'
+            except Exception:
+                pass
+
+
 def _show_palette():
     ui = _app().userInterface
     pal = _palette()
@@ -2510,6 +2682,8 @@ def run(context):
         _keep(_ModelsReady(), app.registerCustomEvent(MODELS_EVENT_ID))
         _keep(_SaveLater(), app.registerCustomEvent(SAVE_EVENT_ID))
         _keep(_DocumentActivated(), app.documentActivated)
+        if hasattr(app, 'documentSaving'):
+            _keep(_DocumentSaving(), app.documentSaving)
 
         ctrl = panel.controls.itemById(CMD_ID) or panel.controls.addCommand(cmd_def)
         ctrl.isPromoted = True

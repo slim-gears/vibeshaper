@@ -26,6 +26,7 @@ class ValidationContext:
     params: Dict[str, Any] = field(default_factory=dict)
     sketches: Set[str] = field(default_factory=set)
     features: Set[str] = field(default_factory=set)
+    sketch_entities: Dict[str, Set[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -48,6 +49,8 @@ class BuildContext:
     eval_count: Callable
     design: Any = None
     styled_bodies: List[Any] = field(default_factory=list)
+    sketch_entities: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    sketch_pt_fns: Dict[str, Callable] = field(default_factory=dict)
 
     def add_feature(self, step: Dict[str, Any], feat: Any, default_id: Optional[str] = None) -> None:
         fid = step.get('id', default_id or f'_{step["op"]}_{self.index}')
@@ -154,3 +157,7 @@ class BaseFeature:
     def rebuild_refs(self, step: Dict[str, Any]):
         """Values in `step` whose parameters require a rebuild when changed (e.g. 3D sketch coords)."""
         return None
+
+    def required_live_sketches(self, step: Dict[str, Any]):
+        """Sketch IDs whose live entity maps must be rebuilt if this step runs in a delta suffix."""
+        return set()

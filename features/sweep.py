@@ -11,12 +11,14 @@ class SweepFeature(BaseFeature):
     fusion_kind = 'Sweep'
     schema = {
         'sketch': {'type': 'string'},
+        'profiles': h.JS_PROFILES,
         'path': {'type': 'string'},
         'mode': JS_MODE,
     }
     prompt = (
         'Sweep:\n'
-        '   {"op": "sweep", "sketch": profile_sketch_id, "path": path_sketch_id, "mode": "new_body"|"join"|"cut"}'
+        '   {"op": "sweep", "sketch": profile_sketch_id, "profiles": profile_selector (optional, default "all"), '
+        '"path": path_sketch_id, "mode": "new_body"|"join"|"cut"}'
     )
     rules = (
         '- For bent pipes, tubing, wire routing, or rails, draw a cross-section `sketch` and a spine/route `path` sketch, then use `sweep`.\n'
@@ -31,6 +33,8 @@ class SweepFeature(BaseFeature):
         h.need(step, where, 'sketch', 'path')
         if step['sketch'] not in ctx.sketches:
             raise ValueError(f'{where}: unknown profile sketch {step["sketch"]!r}')
+        if 'profiles' in step:
+            h.check_profiles(step['profiles'], where, ctx.sketch_entities.get(step['sketch'], set()))
         if step['path'] not in ctx.sketches:
             raise ValueError(f'{where}: unknown path sketch {step["path"]!r}')
         mode = step.get('mode', 'new_body').lower()
@@ -45,12 +49,7 @@ class SweepFeature(BaseFeature):
 
         prof_sk = ctx.sketches[step['sketch']]
         path_sk = ctx.sketches[step['path']]
-        if prof_sk.profiles.count == 0:
-            raise ValueError(f"profile sketch {step['sketch']!r} has no closed profiles")
-        profs = adsk.core.ObjectCollection.create()
-        for k in range(prof_sk.profiles.count):
-            profs.add(prof_sk.profiles.item(k))
-        prof_arg = prof_sk.profiles.item(0) if prof_sk.profiles.count == 1 else profs
+        prof_arg = h.select_profiles(prof_sk, step.get('profiles', 'all'), step['sketch'], ctx, single_as_item=True)
 
         curves = path_sk.sketchCurves
         if curves.count == 0:
@@ -68,12 +67,15 @@ class SweepFeature(BaseFeature):
         op_mode = ctx.ops.get(mode, adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
         inp = h.own_bodies(sweeps.createInput(prof_arg, path, op_mode), ctx.root, mode)
         feat = sweeps.add(inp)
-        h.try_call(setattr, path_sk, 'isLightBulbOn', False)
-        h.try_call(setattr, path_sk, 'isVisible', False)
+        h.hide(prof_sk)
+        h.hide(path_sk)
         ctx.add_feature(step, feat)
 
     def sync_step(self, step, entity, ctx):
         return ctx.sync_mode(step, entity, 'new_body')
+
+    def required_live_sketches(self, step):
+        return (step['sketch'],) if step.get('profiles') not in (None, 'all', 'largest', 'smallest') else ()
 
     def extract_step(self, entity, ctx):
         out = []
@@ -93,3 +95,6 @@ class SweepFeature(BaseFeature):
         ctx.register_id(entity, fid, False)
         out.append({'op': self.op, 'id': fid, 'sketch': prof_sid, 'path': path_sid, 'mode': mode})
         return out
+
+    def required_live_sketches(self, step):
+        return {step['sketch']} if step.get('sketch') and h.profile_needs_live_sketch(step.get('profiles')) else set()

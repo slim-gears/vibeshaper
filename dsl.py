@@ -1479,7 +1479,28 @@ def delete_version(design, group_name, param_names=(), occurrences=(), synced_to
         except Exception:
             pass
     # Delete dependents before the parameters they reference (Fusion refuses deleteMe while referenced).
-    pending = list(reversed(list(param_names)))
+    _delete_user_params(design, param_names, progress=progress)
+    return found
+
+
+class DeltaFallback(RuntimeError):
+    """Incremental delta update cannot be applied safely; caller should perform a full rebuild."""
+
+
+def delete_user_params(design, param_names, progress=None):
+    """Delete Fusion user parameters across multiple passes until no more can be deleted.
+
+    Fusion raises RuntimeError (or returns False) when a parameter is still referenced by another
+    parameter or model dimension, so un-deletable entries are kept for the next pass once their
+    dependents have been removed.
+    """
+    report = progress or (lambda done, total, label: None)
+    seen = set()
+    pending = []
+    for name in reversed(list(param_names or ())):
+        if name and name not in seen:
+            seen.add(name)
+            pending.append(name)
     total_p = len(pending)
     deleted_p = 0
     for _ in range(max(1, len(pending))):
@@ -1490,7 +1511,13 @@ def delete_version(design, group_name, param_names=(), occurrences=(), synced_to
                 report(deleted_p, max(1, total_p), f'Removing parameters ({deleted_p}/{total_p})')
             try:
                 p = design.userParameters.itemByName(name)
-                if not p:
+            except Exception:
+                continue
+            if not p:
+                continue
+            try:
+                if getattr(p, 'isDeletable', True) is False:
+                    still.append(name)
                     continue
                 if p.deleteMe():
                     removed_any = True
@@ -1498,37 +1525,14 @@ def delete_version(design, group_name, param_names=(), occurrences=(), synced_to
                 else:
                     still.append(name)
             except Exception:
-                pass
+                still.append(name)
         if not still or not removed_any:
             break
         pending = still
-    return found
+    return deleted_p
 
 
-class DeltaFallback(RuntimeError):
-    """Incremental delta update cannot be applied safely; caller should perform a full rebuild."""
-
-
-def _delete_user_params(design, param_names):
-    """Delete Fusion user parameters in reverse dependency order across multiple passes."""
-    pending = list(reversed(list(param_names or ())))
-    for _ in range(max(1, len(pending))):
-        still = []
-        removed_any = False
-        for name in pending:
-            try:
-                p = design.userParameters.itemByName(name)
-                if not p:
-                    continue
-                if p.deleteMe():
-                    removed_any = True
-                else:
-                    still.append(name)
-            except Exception:
-                pass
-        if not still or not removed_any:
-            break
-        pending = still
+_delete_user_params = delete_user_params
 
 
 def _timeline_tokens_in_range(tl, start_idx, end_idx):
@@ -1734,6 +1738,8 @@ def _run_timeline_unit(design, tl, unit_root, label, steps_list, done, total, re
                 'z': unit_root.zConstructionAxis}
     sk_map = dict(init_sk or {})
     feat_map = dict(init_feat or {})
+    sk_ent_map = {}
+    sk_pt_map = {}
     styled_bodies = []
     last_feature = init_last
     records = []
@@ -1754,6 +1760,7 @@ def _run_timeline_unit(design, tl, unit_root, label, steps_list, done, total, re
                 base_planes=base, axes_map=axes_map, ops=ops, world=world,
                 ex=ex, cm=cm, angle_ex=angle_ex, eval_count=eval_count, design=design,
                 styled_bodies=styled_bodies,
+                sketch_entities=sk_ent_map, sketch_pt_fns=sk_pt_map,
             )
             feat.execute(s, ctx)
             last_feature = ctx.last_feature
@@ -2301,7 +2308,13 @@ def apply_delta(design, prev_version, d, group_name='VibeShaper', comp=None, pro
     old_params = old_mapped.get('parameters') or {}
     new_params = new_mapped.get('parameters') or {}
     changed_params = {k for k in set(old_params) | set(new_params) if old_params.get(k) != new_params.get(k)}
-    removed_params = [k for k in old_params if k not in new_params]
+    new_fusion_names = set(new_pmap.values()) | set(new_params)
+    removed_params = []
+    _seen_rem = set()
+    for k in list(old_params) + list(old_pmap.values()):
+        if k not in new_fusion_names and k not in _seen_rem:
+            _seen_rem.add(k)
+            removed_params.append(k)
 
     # Expand changed_params to all downstream parameters that depend on them (for rebuild_refs / placement checks).
     def _dep_closure(seeds, pdict):
@@ -2502,6 +2515,35 @@ def apply_delta(design, prev_version, d, group_name='VibeShaper', comp=None, pro
             _rename_group(design, old_gname, new_gname)
             return kept_recs, [], False
 
+        # If any suffix step needs live entity-ID maps from a kept sketch (e.g. multi-profile
+        # master sketch), back up `k` to include that sketch so its entity map is repopulated.
+        needed_sks = set()
+        for ns_tail in new_steps[k:]:
+            ft = features.get_feature(ns_tail.get('op'))
+            if ft is not None:
+                needed_sks.update(ft.required_live_sketches(ns_tail))
+        if needed_sks:
+            back_k = k
+            for idx_p in range(k):
+                rec_p = kept_recs[idx_p]
+                if rec_p.get('is_sketch') and rec_p.get('step_id') in needed_sks:
+                    back_k = min(back_k, idx_p)
+            if back_k < k:
+                k = back_k
+                kept_recs = kept_recs[:k]
+                sk_map, feat_map, last_feat = {}, {}, None
+                for rec_p in kept_recs:
+                    pe = _find_entity(design, rec_p.get('primary_token')) if rec_p.get('primary_token') else None
+                    if pe is not None:
+                        sid_p = rec_p.get('step_id')
+                        if rec_p.get('is_sketch'):
+                            if sid_p:
+                                sk_map[sid_p] = pe
+                        else:
+                            if sid_p:
+                                feat_map[sid_p] = pe
+                            last_feat = pe
+
         stats['tier'] = max(stats['tier'], 3)
         # Verify every prefix entity we're keeping is valid before deleting the suffix
         tail_tokens = [tok for rec in old_recs[k:] for tok in (rec.get('tokens') or ())]
@@ -2545,22 +2587,33 @@ def apply_delta(design, prev_version, d, group_name='VibeShaper', comp=None, pro
         if insert_pos is None and slot_ctx is not None:
             insert_pos = max(0, getattr(tl, 'count', 0) - slot_ctx['after'])
 
-        _delete_tokens_checked(design, tail_tokens)
-        stats['deleted_steps'] += len(old_steps) - k
-
         suffix_steps = new_steps[k:]
         b_start = tl.markerPosition
         rolled = False
-        if insert_pos is not None and 0 <= insert_pos <= getattr(tl, 'count', insert_pos):
-            try:
-                tl.markerPosition = insert_pos
-                b_start = tl.markerPosition
-                rolled = True
-                any_tl_rolled[0] = True
-            except Exception:
-                rolled = False
         styled, suffix_recs = [], []
         try:
+            # Roll timeline just past the last tail item BEFORE deleting so downstream components &
+            # joints are rolled back and never see dangling mid-delete states.
+            if tail_idxs:
+                del_pos = max(tail_idxs) + 1
+                if 0 < del_pos < getattr(tl, 'count', del_pos):
+                    try:
+                        tl.markerPosition = del_pos
+                        rolled = True
+                        any_tl_rolled[0] = True
+                    except Exception:
+                        pass
+            _delete_tokens_checked(design, tail_tokens)
+            stats['deleted_steps'] += len(old_steps) - k
+
+            if insert_pos is not None and 0 <= insert_pos <= getattr(tl, 'count', insert_pos):
+                try:
+                    tl.markerPosition = insert_pos
+                    b_start = tl.markerPosition
+                    rolled = True
+                    any_tl_rolled[0] = True
+                except Exception:
+                    pass
             if suffix_steps:
                 _, styled, suffix_recs = _run_timeline_unit(
                     design, tl, unit_root, label, suffix_steps, 0, len(suffix_steps), report,
@@ -2752,6 +2805,40 @@ def apply_delta(design, prev_version, d, group_name='VibeShaper', comp=None, pro
                     except Exception:
                         pass
 
+        def _has_structural_occ_change(old_node, new_node, lvl_m):
+            """True when delta inside `new_node` will add, delete, move, or rebuild any occurrence."""
+            ocm = {c['id']: c for c in old_node.get('components') or ()}
+            nc_list = list(new_node.get('components') or ())
+            if set(ocm) != {c['id'] for c in nc_list}:
+                return True
+            o_insts = list(old_node.get('instances') or ())
+            n_insts = list(new_node.get('instances') or ())
+            cm_sub = (lvl_m or {}).get('components') or {}
+            for nc in nc_list:
+                cid_x = nc['id']
+                oc = ocm[cid_x]
+                if ('components' in nc) != ('components' in oc):
+                    return True
+                oi = [x for x in o_insts if x['component'] == cid_x] or [{}]
+                ni = [x for x in n_insts if x['component'] == cid_x] or [{}]
+                if len(oi) != len(ni):
+                    return True
+                for a, b in zip(oi, ni):
+                    pblob = json.dumps([b.get('position'), b.get('rotate')])
+                    if (a.get('position') != b.get('position')
+                            or a.get('rotate') != b.get('rotate')
+                            or bool(set(re.findall(r'[A-Za-z_][A-Za-z0-9_]*', pblob)) & dirty_params)):
+                        return True
+                if 'components' in nc:
+                    c_same = (oc == nc) and not _node_refs_changed(nc, dirty_params)
+                    if not c_same:
+                        rec_x = cm_sub.get(cid_x) or {}
+                        if not isinstance(rec_x.get('sub_manifest'), dict):
+                            return True  # Legacy Path D rebuilds occurrences
+                        if _has_structural_occ_change(oc, nc, rec_x['sub_manifest']):
+                            return True
+            return False
+
         def _delta_assembly(parent_comp, old_container, new_container, old_level_m,
                             label_prefix='', title_prefix=None, is_top=True, slot_ctx=None):
             old_c_map = {c['id']: c for c in old_container.get('components') or ()}
@@ -2761,6 +2848,24 @@ def apply_delta(design, prev_version, d, group_name='VibeShaper', comp=None, pro
             new_ids = {c['id'] for c in new_c_list}
             joints_dirty = False
             struct_changed_for_parent = False
+
+            old_joints = list(old_container.get('joints') or ())
+            new_joints = list(new_container.get('joints') or ())
+            old_jg_name = old_manifest.get('joints_group') if is_top else None
+            old_j_toks = list((old_level_m or {}).get('joint_tokens') or ())
+            joints_pre_deleted = False
+
+            # Delete parent joints (RigidGroup / AsBuiltJoint) BEFORE deleting, rebuilding, or moving
+            # any occurrence they reference, preventing dangling assembly pointers that corrupt Fusion saves.
+            if (old_joints or old_j_toks) and _has_structural_occ_change(old_container, new_container, old_level_m):
+                if is_top and old_jg_name:
+                    g_j = _find_group_exact(design, old_jg_name)
+                    if g_j is not None:
+                        _delete_group_contents(design, g_j)
+                _delete_tokens_checked(design, old_j_toks)
+                stats['deleted_steps'] += len(old_joints)
+                joints_pre_deleted = True
+                joints_dirty = True
 
             # Delete removed components first
             for old_cid in old_c_map:
@@ -3091,20 +3196,16 @@ def apply_delta(design, prev_version, d, group_name='VibeShaper', comp=None, pro
                 new_level_m['components'][cid] = c_entry
 
             # Joints delta at this assembly level (try in-place limits/motion update before rebuilding!)
-            old_joints = list(old_container.get('joints') or ())
-            new_joints = list(new_container.get('joints') or ())
             j_live_d, j_struct_d = False, False
             for nj in new_joints:
                 ld, sd = _joint_expr_dirty(nj, dirty_params)
                 j_live_d |= ld
                 j_struct_d |= sd
-            old_jg_name = old_manifest.get('joints_group') if is_top else None
             new_jg_name = (f'{group_name} / Joints' if new_joints else None) if is_top else None
-            old_j_toks = list((old_level_m or {}).get('joint_tokens') or ())
 
             joints_changed = joints_dirty or (old_joints != new_joints) or j_live_d or j_struct_d
             updated_j_in_place = False
-            if joints_changed and not joints_dirty and not j_struct_d and old_joints:
+            if joints_changed and not joints_dirty and not j_struct_d and not joints_pre_deleted and old_joints:
                 ok_jp, n_jp = _try_update_joints_in_place(parent_comp, old_joints, new_joints, dirty_params, cm, rad)
                 if ok_jp:
                     stats['in_place_steps'] += n_jp
@@ -3120,12 +3221,13 @@ def apply_delta(design, prev_version, d, group_name='VibeShaper', comp=None, pro
                     stats['tier'] = max(stats['tier'], 2)
                     if is_top:
                         stats['rebuilt_joints'] = True
-                if is_top and old_jg_name:
-                    g_j = _find_group_exact(design, old_jg_name)
-                    if g_j is not None:
-                        _delete_group_contents(design, g_j)
-                _delete_tokens_checked(design, old_j_toks)
-                stats['deleted_steps'] += len(old_joints)
+                if not joints_pre_deleted:
+                    if is_top and old_jg_name:
+                        g_j = _find_group_exact(design, old_jg_name)
+                        if g_j is not None:
+                            _delete_group_contents(design, g_j)
+                    _delete_tokens_checked(design, old_j_toks)
+                    stats['deleted_steps'] += len(old_joints)
                 if new_joints:
                     def _rebuild_level_joints():
                         j_start = tl.markerPosition
@@ -3192,6 +3294,22 @@ def apply_delta(design, prev_version, d, group_name='VibeShaper', comp=None, pro
             _restore_motions(target_comp, new_mapped, top_occ_map)
 
     _delete_user_params(design, removed_params)
+    # Post-delta timeline health check: if rolling/patching left any timeline feature or joint in
+    # ErrorFeatureHealthState (2), trigger a clean rebuild rather than leaving a corrupt state.
+    if hasattr(tl, 'item'):
+        err_state = getattr(getattr(adsk.fusion, 'FeatureHealthStates', None), 'ErrorFeatureHealthState', 2)
+        for idx in range(getattr(tl, 'count', 0)):
+            try:
+                it = tl.item(idx)
+                if getattr(it, 'isGroup', False):
+                    continue
+                ent = getattr(it, 'entity', None)
+                if ent is not None and getattr(ent, 'healthState', 0) == err_state:
+                    raise DeltaFallback(f'timeline feature {getattr(ent, "name", idx)!r} entered error state after delta')
+            except DeltaFallback:
+                raise
+            except Exception:
+                pass
     report(1, 1, 'Done')
     return {
         'group_name': group_name,

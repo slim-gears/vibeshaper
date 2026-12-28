@@ -10,12 +10,12 @@ class ShellFeature(BaseFeature):
     fusion_kind = 'Shell'
     schema = {
         'thickness': JS_LEN,
-        'remove_faces': {'enum': ['top', 'bottom', 'none']},
+        'remove_faces': h.JS_FACES,
         'target': {'type': 'string'},
     }
     prompt = (
         'Shell (ONLY uses thickness and remove_faces! NEVER put radius or edges here!):\n'
-        '   {"op": "shell", "thickness": length, "remove_faces": "top"|"bottom"|"none"}'
+        '   {"op": "shell", "thickness": length, "remove_faces": "top"|"bottom"|"none"|face_object, "target": body_or_feature_id (optional)}'
     )
     rules = (
         '- For hollow boxes or open containers, prefer `shell` with `remove_faces: "top"` over manual pocket cuts!\n'
@@ -26,8 +26,7 @@ class ShellFeature(BaseFeature):
     def validate(self, step, where, ctx):
         h.need(step, where, 'thickness')
         faces = step.get('remove_faces', 'top')
-        if isinstance(faces, str) and faces not in h.FACE_SELECTORS:
-            raise ValueError(f'{where}: remove_faces selector must be one of {h.FACE_SELECTORS} or an object')
+        h.check_faces(faces, f'{where}.remove_faces', ctx.features, allow_none=True)
         if 'id' in step:
             ctx.features.add(step['id'])
 
@@ -35,7 +34,7 @@ class ShellFeature(BaseFeature):
         import adsk.core
 
         body = h.get_body(ctx.root, step.get('target'), ctx.features)
-        faces = h.select_faces(body, step.get('remove_faces', 'top'))
+        faces = h.select_faces(body, step.get('remove_faces', 'top'), ctx.features)
         col = adsk.core.ObjectCollection.create()
         for f in faces:
             col.add(f)

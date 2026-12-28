@@ -4,6 +4,26 @@ All notable changes to VibeShaper (called PromptCAD up to 0.2.0). The format fol
 
 ## [Unreleased]
 
+## [0.13.0]
+
+### Added
+- **Multi-profile master sketches (`profiles` selector).** `extrude`, `revolve`, `sweep`, and `loft` now accept `"profiles"` (`"all"`, `"largest"`, `"smallest"`, entity ID or list, `{"within": ..., "exclude": ...}`, or `{"at": [x, y]}`) so multiple features on one plane can share a single master sketch instead of creating a new sketch for each feature. Added `BaseFeature.required_live_sketches()` and `BaseEntity.required_live_sketches()` so incremental delta rebuilds stay strictly Open/Closed.
+- **Projected sketch geometry (`features/entities/project.py`).** Added an auto-discovered `"project"` sketch entity plugin supporting `faces`, `edges`, earlier `sketch` (with optional `entity`), `body`, and `cut_edges`, with optional `construction` and `linked` flags via Fusion's `project2` / `projectCutEdges`.
+- **Helical & herringbone gears (`shapes/spur_gear.py`, `features/circular_pattern.py`).** Added `"helix_angle"` and `"herringbone": true` support to `spur_gear`, plus multi-feature `"features": [...]` support in `circular_pattern`.
+- **Through-all, up-to-object, symmetric, and start-offset extents (`extrude`, `revolve`, `sketch`, `mirror`, `shell`).** Added `"to": "all"` (with `"direction"`), `"to"` planar face/plane selectors with `"to_offset"`, `"from"`/`"from_offset"`, and `"symmetric": true` on `extrude` and `revolve`; unified planar face selectors (including split coplanar faces) across `sketch`, `mirror`, and `shell`.
+- **Aspect-aware viewport auto-fit and `focus` framing (`tools/view.py`).** `capture_viewport` now computes exact aspect-aware 3D bounding-box framing for `(width, height)` and supports optional `"focus"` targeting by component/body name or `[x, y, z]` mm center/radius/box.
+
+### Fixed
+- **Fusion 2 MiB single-attribute save corruption (`chat.py`, `VibeShaper.py`, `tools/design.py`, `palette/app.js`).** Compressed (`zlib` + base64) and chunked document attributes at `<= 256 KiB` per attribute (auto-healing oversized legacy attributes on open/reload), compacted large raw JSON user turn text into a concise summary pill, stripped stale `manifest` blobs from non-current versions, and pruned dead entity tokens in `tools/design.py` `Refs` during `get_overview` so large multi-version designs never cross Fusion's 2 MiB `Ns::SegmentSaver::save` ceiling.
+- **Build AutoSave & re-entrant safety (`VibeShaper.py`).** Deferred Fusion's `automaticRecoveryBackupInterval` and `isAutomaticVersioningEnabled` in `try`/`finally` during `_BuildExecute`, added a `documentSaving` cancel guard mid-build, and isolated re-entrant MCP tool calls and `_SaveLater` writes during `adsk.doEvents()`.
+- **Delta save stability (`dsl.py`, `VibeShaper.py`).** Pre-deleted parent `RigidGroup`/`AsBuiltJoint` items before deleting child or nested grandchild occurrences, rolled `timeline.markerPosition` past `tail_tokens` before deletion, added post-delta `ErrorFeatureHealthState` fallback detection, and cleaned both old and new group names on fallback.
+- **Viewport camera mode & zoom restoration (`tools/view.py`).** Detected and preserved `"Perspective with Ortho Faces"` via Fusion's UI toolbar controls, applied a two-step camera update on `Perspective -> Orthographic` transitions so `setExtents()` is honored, and restored the untouched original camera in `finally:`.
+- **Stale user parameter cleanup (`dsl.py`, `VibeShaper.py`).** Unified `dsl.delete_user_params()` to retry across parameter dependency chains when `deleteMe()` raises `RuntimeError` or `isDeletable` is `False`, and swept orphaned parameters from prior versions on replacement builds.
+- **Consistent sketch & offset-plane hiding.** Unified `features/_helpers.hide()` across sketches, offset planes, extrude/revolve/sweep/loft, and circular patterns so helper geometry is never left visible.
+
+### Changed
+- **Coding agent guidelines (`AGENTS.md`).** Added Red → Green bug-reproduction-first rule and reinforced strict plugin boundaries and lean core on bug fixes as well as features.
+
 ## [0.12.2]
 
 ### Added
@@ -165,7 +185,8 @@ First public version.
 - **Pluggable tools**: toolkits are plugins in `tools/`, like providers.
 - Settings and logs are kept in the user's own folder (`%APPDATA%\PromptCAD`, `~/Library/Application Support/PromptCAD`), outside the add-in.
 
-[Unreleased]: https://github.com/slim-gears/vibeshaper/compare/v0.12.2...HEAD
+[Unreleased]: https://github.com/slim-gears/vibeshaper/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/slim-gears/vibeshaper/compare/v0.12.2...v0.13.0
 [0.12.2]: https://github.com/slim-gears/vibeshaper/compare/v0.12.1...v0.12.2
 [0.12.1]: https://github.com/slim-gears/vibeshaper/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/slim-gears/vibeshaper/compare/v0.11.0...v0.12.0

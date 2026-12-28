@@ -130,6 +130,12 @@ A sketch step contains a non-empty `entities` array. Every entity may include an
 ```
 * **Keys**: `type` *(required)*, `start` *(required)*, `closed` *(optional)*, `segments` *(required)*, `id` *(optional)*
 
+### 4.9. Project (`project`)
+```text
+- {"type": "project", "id": optional_name, "faces": face_selector | "edges": edge_selector | "sketch": earlier_sketch_id (with optional "entity": entity_id) | "body": true|body_or_feature_id | "cut_edges": true|body_or_feature_id, "target": body_or_feature_id (optional), "construction": true|false (optional, default false), "linked": true|false (optional, default true)}
+```
+* **Keys**: `type` *(required)*, `faces` *(optional)*, `edges` *(optional)*, `sketch` *(optional)*, `entity` *(optional)*, `body` *(optional)*, `cut_edges` *(optional)*, `target` *(optional)*, `construction` *(optional)*, `linked` *(optional)*, `id` *(optional)*
+
 ---
 
 ## 5. Timeline Operations
@@ -139,25 +145,31 @@ The `timeline` is an ordered array of step objects. Each step specifies `"op"` f
 ### 5.1. `sketch` (Sketch)
 ```text
 Sketch:
-   {"op": "sketch", "id": unique_name, "plane": "xy"|"xz"|"yz"|"3d", "offset": length (optional, 2D planes only), "entities": [entity, ...], "constraints": [{"type": "perpendicular"|"parallel"|"concentric"|"tangent"|"equal"|"coincident", "entities": [id1, id2]}, {"type": "midpoint", "point": pt_id, "entity": line_id}, {"type": "symmetry", "entities": [id1, id2], "symmetry_line": line_id}, ...] (optional)}
-   (With `"plane": "3d"`, open/closed 3D curves use world coordinates `[x, y, z]` for 3D sweep paths or loft guide rails.)
+   {"op": "sketch", "id": unique_name, "plane": "xy"|"xz"|"yz"|"3d"|"top"|"bottom"|face_object, "offset": length (optional, 2D planes/faces only), "target": body_or_feature_id (optional, for face planes), "entities": [entity, ...], "constraints": [{"type": "perpendicular"|"parallel"|"concentric"|"tangent"|"equal"|"coincident", "entities": [id1, id2]}, {"type": "midpoint", "point": pt_id, "entity": line_id}, {"type": "symmetry", "entities": [id1, id2], "symmetry_line": line_id}, ...] (optional)}
+   (With `"plane": "3d"`, open/closed 3D curves use world coordinates `[x, y, z]` for 3D sweep paths or loft guide rails.
+    With a planar face selector in `"plane"` e.g. `"top"` or `{"feature": "base", "faces": "end"}`, the sketch sits directly on that face.)
 ```
-* **Step keys**: `op`, `id` *(optional unless required above)*, `plane`, `offset`, `entities`, `constraints`
+* **Step keys**: `op`, `id` *(optional unless required above)*, `plane`, `offset`, `target`, `entities`, `constraints`
 
 ### 5.2. `extrude` (Extrude)
 ```text
 Extrude:
-   {"op": "extrude", "id": optional_name, "sketch": sketch_id, "distance": length, "mode": "new_body"|"join"|"cut"|"intersect"}
+   {"op": "extrude", "id": optional_name, "sketch": sketch_id, "profiles": "all"|"largest"|"smallest"|entity_id|[id1,...]|{"within": id, "exclude": [...]}|{"at": [x,y]} (optional, default "all"), "distance": length, "symmetric": true|false (optional, total length centered on sketch), "mode": "new_body"|"join"|"cut"|"intersect"}
+   Through-all or up-to-object extents (use "to" instead of "distance"):
+   {"op": "extrude", "sketch": sketch_id, "to": "all", "direction": "positive"|"negative"|"both" (optional), "mode": "cut"}
+   {"op": "extrude", "sketch": sketch_id, "to": "xy"|"xz"|"yz"|"top"|"bottom"|face_object, "to_offset": length (optional), "direction": "positive"|"negative" (optional), "target": body_or_feature_id (optional), "mode": ...}
+   Optional start offset/face on any extrude: "from": "xy"|"xz"|"yz"|"top"|"bottom"|face_object, "from_offset": length
 ```
-* **Step keys**: `op`, `id` *(optional unless required above)*, `sketch`, `distance`, `mode`
-- An extrude or revolve uses EVERY closed region of its sketch. Never draw a shape inside another shape in the same sketch.
+* **Step keys**: `op`, `id` *(optional unless required above)*, `sketch`, `profiles`, `distance`, `to`, `to_offset`, `offset`, `direction`, `symmetric`, `from`, `from_offset`, `target`, `mode`
+- Multiple features on the same plane can share ONE master `sketch`: give each closed sketch entity an `"id"`, then select specific closed regions per `extrude`/`revolve`/`sweep` via `"profiles"` (e.g. `"profiles": "outer"`, `["h1", "h2"]`, `{"within": "outer", "exclude": ["h1"]}`, or `{"at": [x, y]}`). Combine shared master sketches with `"from"`/`"from_offset"` and `"to"`/`"to_offset"` instead of creating a new offset plane & sketch for every feature! Omitting `"profiles"` extrudes `"all"` closed regions of the sketch.
+- Prefer `"to": "all"` for through-holes/through-cuts and `"to": face_object` (with optional `"to_offset"`) when extruding up to an existing face or plane, so cuts never leave stray thin walls.
 
 ### 5.3. `revolve` (Revolve)
 ```text
 Revolve:
-   {"op": "revolve", "id": optional_name, "sketch": sketch_id, "axis": "x"|"y"|"z", "angle": "360 deg" (optional), "mode": "new_body"|"join"|"cut"}
+   {"op": "revolve", "id": optional_name, "sketch": sketch_id, "profiles": profile_selector (optional, default "all"), "axis": "x"|"y"|"z", "angle": "360 deg" (optional), "symmetric": true|false (optional, total sweep centered on sketch), "to": plane_or_face_selector or [side1_selector, side2_selector] (optional, replaces angle), "target": body_or_feature_id (optional), "mode": "new_body"|"join"|"cut"}
 ```
-* **Step keys**: `op`, `id` *(optional unless required above)*, `sketch`, `axis`, `angle`, `mode`
+* **Step keys**: `op`, `id` *(optional unless required above)*, `sketch`, `profiles`, `axis`, `angle`, `symmetric`, `to`, `target`, `mode`
 
 ### 5.4. `fillet` (Fillet)
 ```text
@@ -181,7 +193,7 @@ Chamfer:
 ### 5.6. `shell` (Shell)
 ```text
 Shell (ONLY uses thickness and remove_faces! NEVER put radius or edges here!):
-   {"op": "shell", "thickness": length, "remove_faces": "top"|"bottom"|"none"}
+   {"op": "shell", "thickness": length, "remove_faces": "top"|"bottom"|"none"|face_object, "target": body_or_feature_id (optional)}
 ```
 * **Step keys**: `op`, `id` *(optional unless required above)*, `thickness`, `remove_faces`, `target`
 - For hollow boxes or open containers, prefer `shell` with `remove_faces: "top"` over manual pocket cuts!
@@ -199,10 +211,10 @@ Offset Face (Press/Pull faces outward with positive distance or inward with nega
 ### 5.8. `circular_pattern` (Circular pattern)
 ```text
 Circular Pattern:
-   {"op": "circular_pattern", "feature": feature_id (optional), "axis": "z", "center": [a, b] (optional, default [0, 0]), "quantity": count, "angle": "360 deg"}
+   {"op": "circular_pattern", "feature": feature_id (or "features": [id1, id2, ...], optional), "axis": "z", "center": [a, b] (optional, default [0, 0]), "quantity": count, "angle": "360 deg"}
    The axis passes through "center" ([x, y] for "z", [y, z] for "x", [x, z] for "y"). Set it whenever the patterned part is not centered on the origin.
 ```
-* **Step keys**: `op`, `id` *(optional unless required above)*, `feature`, `axis`, `center`, `quantity`, `angle`
+* **Step keys**: `op`, `id` *(optional unless required above)*, `feature`, `features`, `axis`, `center`, `quantity`, `angle`
 - For radial arrays (e.g. 6 bolt holes on a flange), draw ONE hole and use `circular_pattern`!
 
 ### 5.9. `linear_pattern` (Linear pattern)
@@ -224,7 +236,7 @@ Thread:
 ### 5.11. `mirror` (Mirror)
 ```text
 Mirror:
-   {"op": "mirror", "feature": feature_id (optional), "target": body_or_feature_id (optional), "plane": "xy"|"xz"|"yz"|"top"|"bottom", "offset": length (optional), "combine": true|false (optional, default true)}
+   {"op": "mirror", "feature": feature_id (optional), "target": body_or_feature_id (optional), "plane": "xy"|"xz"|"yz"|"top"|"bottom"|face_object, "offset": length (optional), "combine": true|false (optional, default true)}
 ```
 * **Step keys**: `op`, `id` *(optional unless required above)*, `feature`, `plane`, `offset`, `combine`, `target`
 - For symmetric designs, model ONE half and use `mirror` across "xz" or "yz" with `combine: true` to complete the full symmetric body!
@@ -240,9 +252,9 @@ Combine (Boolean):
 ### 5.13. `sweep` (Sweep)
 ```text
 Sweep:
-   {"op": "sweep", "sketch": profile_sketch_id, "path": path_sketch_id, "mode": "new_body"|"join"|"cut"}
+   {"op": "sweep", "sketch": profile_sketch_id, "profiles": profile_selector (optional, default "all"), "path": path_sketch_id, "mode": "new_body"|"join"|"cut"}
 ```
-* **Step keys**: `op`, `id` *(optional unless required above)*, `sketch`, `path`, `mode`
+* **Step keys**: `op`, `id` *(optional unless required above)*, `sketch`, `profiles`, `path`, `mode`
 - For bent pipes, tubing, wire routing, or rails, draw a cross-section `sketch` and a spine/route `path` sketch, then use `sweep`.
 - For hollow pipes or conduit: to ensure fluid can pass through, FIRST sweep the outer pipe body (`mode: "new_body"`), THEN sweep an inner bore circle with a smaller diameter along the path (`mode: "cut"`) so the pipe is hollow and has a through-bore from end to end.
 - When modeling a gusset rib against a round pipe or cylinder: rib sketch points MUST extend into the body centerline (e.g. at [0, 0] or into the wall), NOT stop on the outer radius. Because round cylinders curve away from the offset sketch plane, stopping at the outer radius causes floating gaps!
@@ -250,9 +262,9 @@ Sweep:
 ### 5.14. `loft` (Loft)
 ```text
 Loft:
-   {"op": "loft", "sketches": [sketch_id_1, sketch_id_2, ...], "rails": [rail_sketch_id, ...] (optional), "centerline": centerline_sketch_id (optional), "closed": false (optional), "mode": "new_body"|"join"|"cut"|"intersect"}
+   {"op": "loft", "sketches": [sketch_id_1, sketch_id_2, ...], "profiles": [sel_1, sel_2, ...] (optional), "rails": [rail_sketch_id, ...] (optional), "centerline": centerline_sketch_id (optional), "closed": false (optional), "mode": "new_body"|"join"|"cut"|"intersect"}
 ```
-* **Step keys**: `op`, `id` *(optional unless required above)*, `sketches`, `rails`, `centerline`, `closed`, `mode`
+* **Step keys**: `op`, `id` *(optional unless required above)*, `sketches`, `profiles`, `rails`, `centerline`, `closed`, `mode`
 - For smooth transitions between different cross-sections (e.g. a round-to-rectangular nozzle, tapered wing, horn, or ergonomic handle), draw each cross-section in its own offset `sketch` and blend them with `loft`.
 - Every guide rail in `loft` `"rails"` MUST touch the perimeter of EVERY cross-section in `"sketches"` at the exact same coordinates (`ASM_GUIDE_NOT_INTERSECT` occurs if a rail misses any intermediate profile); if you want a rail to curve between start and end profiles without matching an intermediate profile, omit the intermediate profile or use `"centerline"` instead.
 
@@ -275,20 +287,23 @@ Appearance / Material (set physical material and/or color on a body; prefer top-
 ### 5.17. Shapes (plugin steps)
 Ready-made parametric parts and features in `shapes/`. Each expands into ordinary parameters and timeline steps before validation and build, prefixed by its required `"id"` (`<id>_...`). Every preset dimension can be overridden.
 
-#### `spur_gear` — Spur gear
+#### `spur_gear` — Spur / helical / herringbone gear
 ```text
 {"op": "spur_gear", "id": name, "module": length, "teeth": count, "thickness": length,
  "center": [a, b] (optional, default [0, 0]), "plane": "xy"|"xz"|"yz" (optional, default "xy"), "offset": length (optional),
- "pressure_angle": angle (optional, default "20 deg"), "rotate": angle (optional), "bore": diameter (optional),
- "mode": "new_body"|"join" (optional)}
-  An involute spur gear in one step; its pitch diameter is module * teeth. The step's "id" names the finished gear.
-  Gears that mesh share module and pressure angle; their centers are module * (teeth1 + teeth2) / 2 apart.
+ "pressure_angle": angle (optional, default "20 deg"), "helix_angle": angle (optional, default "0 deg", ±45 deg max),
+ "herringbone": true|false (optional, default false; double-helical chevron teeth when helix_angle != 0),
+ "rotate": angle (optional), "bore": diameter (optional), "mode": "new_body"|"join" (optional)}
+  An involute spur, helical, or herringbone gear in one step; transverse pitch diameter is module * teeth.
+  The step's "id" names the finished gear. Gears that mesh share module and pressure angle, use opposite
+  helix_angle signs (e.g. "25 deg" and "-25 deg") for helical/herringbone pairs, and place centers
+  module * (teeth1 + teeth2) / 2 apart.
   A gear at the origin has a tooth pointing along +a. For a second gear placed along +a, set "rotate": "180 deg / teeth2"
   when teeth2 is even (so a gap faces the first gear's tooth); leave rotate out when teeth2 is odd.
   Example: {"op": "spur_gear", "id": "gear2", "module": "gear_module", "teeth": "gear2_teeth", "thickness": "gear_thick",
-   "center": ["gear_module * (gear1_teeth + gear2_teeth) / 2", 0], "bore": "8 mm"}
+   "helix_angle": "-25 deg", "herringbone": true, "center": ["gear_module * (gear1_teeth + gear2_teeth) / 2", 0], "bore": "8 mm"}
 ```
-* **Step keys**: `op`, `id` *(required)*, `module`, `teeth`, `thickness`, `pressure_angle`, `rotate`, `bore`
+* **Step keys**: `op`, `id` *(required)*, `module`, `teeth`, `thickness`, `pressure_angle`, `helix_angle`, `herringbone`, `rotate`, `bore`
 
 #### `bolt_hole` — Bolt hole
 ```text

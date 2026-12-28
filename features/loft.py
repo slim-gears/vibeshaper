@@ -26,6 +26,7 @@ class LoftFeature(BaseFeature):
     fusion_kind = 'Loft'
     schema = {
         'sketches': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 2},
+        'profiles': {'type': 'array', 'items': h.JS_PROFILES},
         'rails': {'type': 'array', 'items': {'type': 'string'}},
         'centerline': {'type': 'string'},
         'closed': {'type': 'boolean'},
@@ -33,8 +34,8 @@ class LoftFeature(BaseFeature):
     }
     prompt = (
         'Loft:\n'
-        '   {"op": "loft", "sketches": [sketch_id_1, sketch_id_2, ...], "rails": [rail_sketch_id, ...] (optional), '
-        '"centerline": centerline_sketch_id (optional), "closed": false (optional), '
+        '   {"op": "loft", "sketches": [sketch_id_1, sketch_id_2, ...], "profiles": [sel_1, sel_2, ...] (optional), '
+        '"rails": [rail_sketch_id, ...] (optional), "centerline": centerline_sketch_id (optional), "closed": false (optional), '
         '"mode": "new_body"|"join"|"cut"|"intersect"}'
     )
     rules = (
@@ -59,6 +60,12 @@ class LoftFeature(BaseFeature):
         for sid in sks:
             if not isinstance(sid, str) or sid not in ctx.sketches:
                 raise ValueError(f'{where}: unknown section sketch {sid!r}')
+        if 'profiles' in step:
+            psels = step['profiles']
+            if not isinstance(psels, list) or len(psels) != len(sks):
+                raise ValueError(f'{where}: profiles must be a list with one selector per sketch ({len(sks)})')
+            for j, (sid, psel) in enumerate(zip(sks, psels)):
+                h.check_profiles(psel, f'{where}.profiles[{j}]', ctx.sketch_entities.get(sid, set()))
         if 'rails' in step and 'centerline' in step:
             raise ValueError(f'{where}: loft cannot have both rails and centerline')
         if 'rails' in step:
@@ -93,17 +100,10 @@ class LoftFeature(BaseFeature):
             inp.isClosed = True
 
         sections = inp.loftSections
-        for sid in step['sketches']:
+        psels = step.get('profiles') or [None] * len(step['sketches'])
+        for sid, psel in zip(step['sketches'], psels):
             sk = ctx.sketches[sid]
-            if sk.profiles.count == 0:
-                raise ValueError(f"section sketch {sid!r} has no closed profiles")
-            if sk.profiles.count == 1:
-                sections.add(sk.profiles.item(0))
-            else:
-                profs = adsk.core.ObjectCollection.create()
-                for k in range(sk.profiles.count):
-                    profs.add(sk.profiles.item(k))
-                sections.add(profs)
+            sections.add(h.select_profiles(sk, psel if psel is not None else 'all', sid, ctx, single_as_item=True))
 
         guide_sketches = []
         if 'centerline' in step:
@@ -118,13 +118,21 @@ class LoftFeature(BaseFeature):
                 guide_sketches.append(r_sk)
 
         feat = lofts.add(inp)
+        for sid in step['sketches']:
+            h.hide(ctx.sketches[sid])
         for g_sk in guide_sketches:
-            h.try_call(setattr, g_sk, 'isLightBulbOn', False)
-            h.try_call(setattr, g_sk, 'isVisible', False)
+            h.hide(g_sk)
         ctx.add_feature(step, feat)
 
     def sync_step(self, step, entity, ctx):
         return ctx.sync_mode(step, entity, 'new_body')
+
+    def required_live_sketches(self, step):
+        psels = step.get('profiles') or ()
+        return tuple(
+            sid for sid, ps in zip(step.get('sketches') or (), psels)
+            if ps not in (None, 'all', 'largest', 'smallest')
+        )
 
     def extract_step(self, entity, ctx):
         out = []
@@ -147,3 +155,12 @@ class LoftFeature(BaseFeature):
         ctx.register_id(entity, fid, False)
         out.append({'op': self.op, 'id': fid, 'sketches': sec_ids, 'mode': mode})
         return out
+
+    def required_live_sketches(self, step):
+        profs = step.get('profiles')
+        if not isinstance(profs, list):
+            return set()
+        return {
+            sid for sid, sel in zip(step.get('sketches') or (), profs)
+            if sid and h.profile_needs_live_sketch(sel)
+        }

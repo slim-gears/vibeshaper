@@ -884,7 +884,8 @@ class _FakeViewport:
         return True
 
     def saveAsImageFile(self, filename, width, height):
-        self.saved.append((filename, width, height, (round(self.camera.eye.x, 3), round(self.camera.eye.y, 3), round(self.camera.eye.z, 3))))
+        e, t = self.camera.eye, self.camera.target
+        self.saved.append((filename, width, height, (round(e.x - t.x, 3), round(e.y - t.y, 3), round(e.z - t.z, 3))))
         pathlib.Path(filename).write_bytes(b'\x89PNG\r\n\x1a\nFAKEPNG')
         return True
 
@@ -896,7 +897,7 @@ _vres = toolbox.run(VKIT, 'capture_viewport', {'views': ['front', 'top'], 'width
 assert _vres['views'] == ['front', 'top'] and _vres['count'] == 2 and _vres['width'] == 640 and _vres['height'] == 480
 assert len(_vres['images']) == 2 and all(img['mime_type'] == 'image/png' and img['data'] for img in _vres['images'])
 assert len(_fake_vp.saved) == 2
-# Front view looks from -Y toward target (0,0,0), top view from +Z
+# Front view looks from -Y toward model center, top view from +Z
 assert _fake_vp.saved[0][3][0] == 0.0 and _fake_vp.saved[0][3][1] < 0 and _fake_vp.saved[0][3][2] == 0.0
 assert _fake_vp.saved[1][3][0] == 0.0 and _fake_vp.saved[1][3][1] == 0.0 and _fake_vp.saved[1][3][2] > 0
 # Original camera position is restored after capturing
@@ -1788,11 +1789,16 @@ validate({"parameters": {"off": "20 mm"}, "timeline": [
     {"op": "extrude", "id": "b", "sketch": "s", "distance": 10},
     {"op": "mirror", "target": "b", "plane": "yz", "offset": "off", "combine": True},
 ]})
-_fails({"parameters": {}, "timeline": [
+validate({"parameters": {}, "timeline": [
     {"op": "sketch", "id": "s", "plane": "xy", "entities": [{"type": "circle", "center": [0, 0], "diameter": 10}]},
     {"op": "extrude", "id": "b", "sketch": "s", "distance": 10},
     {"op": "mirror", "plane": "top", "offset": 5},
-]}, 'base plane')
+]})
+_fails({"parameters": {}, "timeline": [
+    {"op": "sketch", "id": "s", "plane": "xy", "entities": [{"type": "circle", "center": [0, 0], "diameter": 10}]},
+    {"op": "extrude", "id": "b", "sketch": "s", "distance": 10},
+    {"op": "mirror", "plane": "all", "offset": 5},
+]}, 'cannot be "all"')
 _fails({"parameters": {}, "timeline": [
     {"op": "sketch", "id": "s", "plane": "xy", "entities": [{"type": "circle", "center": [0, 0], "diameter": 10}]},
     {"op": "extrude", "id": "b", "sketch": "s", "distance": 10},
@@ -2013,6 +2019,47 @@ _fails(_g(id='my gear'), 'snake_case')
 _fails(_g(mode='cut'), 'mode')
 _fails({"parameters": {"g_pitch_r": "1 mm"}, "timeline": _g()['timeline']}, 'already exist')
 _fails({"parameters": {}, "timeline": [{"op": "spur_gear", "id": "g", "module": 2, "thickness": 5}]}, 'missing teeth')
+
+# Helical & herringbone gear expansion, meshing pitch-arc parity, and validation
+_hel = _g(helix_angle='25 deg', thickness='12 mm', offset='4 mm', bore='8 mm')
+validate(_hel)
+_hel_x = dsl_mod.expand_shapes(_hel)
+_hel_by = {s.get('id'): s for s in _hel_x['timeline']}
+assert _hel_by['g_tooth']['op'] == 'loft' and len(_hel_by['g_tooth']['sketches']) == 5
+assert _hel_by['g']['op'] == 'circular_pattern' and _hel_by['g']['feature'] == 'g_tooth'
+assert '4 mm' in _hel_by['g_tooth_sk_2']['offset'] and '0.5' in _hel_by['g_tooth_sk_2']['offset']
+_hel_vals, _ = _eval_params(_hel_x['parameters'])
+_expected_twist = 12.0 * math.tan(math.radians(25.0)) / 20.0
+assert abs(_hel_vals['g_twist_angle'] - _expected_twist) < 1e-9
+
+_hb_pair = {
+    'parameters': {'gm': '2 mm', 'z1': '15', 'z2': '26', 'gt': '14 mm', 'ha': '25 deg'},
+    'timeline': [
+        {'op': 'spur_gear', 'id': 'hb1', 'module': 'gm', 'teeth': 'z1', 'thickness': 'gt',
+         'helix_angle': 'ha', 'herringbone': True, 'bore': '6 mm'},
+        {'op': 'spur_gear', 'id': 'hb2', 'module': 'gm', 'teeth': 'z2', 'thickness': 'gt',
+         'helix_angle': '-ha', 'herringbone': True, 'center': ['gm * (z1 + z2) / 2', 0],
+         'rotate': '180 deg / z2', 'bore': '8 mm'},
+    ],
+}
+validate(_hb_pair)
+_hb_x = dsl_mod.expand_shapes(_hb_pair)
+_hb_by = {s.get('id'): s for s in _hb_x['timeline']}
+assert _hb_by['hb1_tooth_lo']['op'] == 'loft' and _hb_by['hb1_tooth_lo']['sketches'] == ['hb1_tooth_sk_0', 'hb1_tooth_sk_1', 'hb1_tooth_sk_2']
+assert _hb_by['hb1_tooth_hi']['op'] == 'loft' and _hb_by['hb1_tooth_hi']['sketches'] == ['hb1_tooth_sk_2', 'hb1_tooth_sk_3', 'hb1_tooth_sk_4']
+assert _hb_by['hb1']['op'] == 'circular_pattern' and _hb_by['hb1']['features'] == ['hb1_tooth_lo', 'hb1_tooth_hi']
+_hb_vals, _ = _eval_params(_hb_x['parameters'])
+# Meshing conjugate check: equal pitch-circle arc shift at midplane (opposite twist signs)
+_arc1 = _hb_vals['hb1_pitch_r'] * (0.5 * _hb_vals['hb1_twist_angle'])
+_arc2 = _hb_vals['hb2_pitch_r'] * (0.5 * _hb_vals['hb2_twist_angle'])
+assert abs(_arc1 + _arc2) < 1e-9 and abs(_arc1 - 7.0 * math.tan(math.radians(25.0))) < 1e-9
+# Top slice of herringbone returns to exact 0 twist (matching bottom slice)
+assert _hb_by['hb1_tooth_sk_0']['entities'][0]['segments'][2]['through'] == _hb_by['hb1_tooth_sk_4']['entities'][0]['segments'][2]['through']
+
+_fails(_g(herringbone=True), 'non-zero helix_angle')
+_fails(_g(herringbone=True, helix_angle='0 deg'), 'non-zero helix_angle')
+_fails(_g(helix_angle='55 deg'), 'within')
+_fails(_g(herringbone='yes', helix_angle='20 deg'), 'true or false')
 
 _sk1 = {"op": "sketch", "id": "s", "plane": "xy", "entities": [{"type": "circle", "center": [0, 0], "diameter": 10}]}
 
@@ -3112,7 +3159,10 @@ class _Attrs:
         return self.d.get((group, name))
 
     def add(self, group, name, value):
-        self.d[(group, name)] = SimpleNamespace(value=value)
+        self.d[(group, name)] = SimpleNamespace(
+            value=value,
+            deleteMe=lambda g=group, n=name: self.d.pop((g, n), None) is not None,
+        )
 
 
 class _Harness:
@@ -3784,7 +3834,7 @@ assert [(f.order, f.op) for f in _all_feats] == sorted((f.order, f.op) for f in 
 
 _all_ents = _ent_reg.get_all_entities()
 _ent_types = [e.type for e in _all_ents]
-assert len(_ent_types) == 8
+assert len(_ent_types) == 9
 assert [(e.order, e.type) for e in _all_ents] == sorted((e.order, e.type) for e in _all_ents)
 
 for _f in ('dsl.py', 'VibeShaper.py', 'bom.py', 'chat.py', 'userdata.py',
@@ -6143,10 +6193,16 @@ _app32 = _NS(activeViewport=_vp32)
 _p32_ticks = []
 _ctx32 = toolbox.ToolContext(_app32, _des32, {}, progress=lambda d, t, lbl: _p32_ticks.append((d, t, lbl)))
 
-# 32a. Fit is guaranteed before snapshot even on "current" view, and viewExtents is restored
+# 32a. Autofit frames the model bbox even on "current" view (centering target before save), and viewExtents is restored
+_cur_t32 = []
+_orig_save32 = _vp32.saveAsImageFile
+def _spy_save32(path, w, h):
+    _cur_t32.append((round(_vp32.camera.target.x, 3), round(_vp32.camera.target.y, 3), round(_vp32.camera.target.z, 3)))
+    return _orig_save32(path, w, h)
+_vp32.saveAsImageFile = _spy_save32
 _r32_cur = vt.capture_viewport(_ctx32, {'views': ['current']})
-assert _r32_cur['views'] == ['current'] and ('fit',) in _v32_events
-assert _v32_events.index(('fit',)) < _v32_events.index(('save', 800, 600))
+_vp32.saveAsImageFile = _orig_save32
+assert _r32_cur['views'] == ['current'] and _cur_t32 == [(1.0, 0.0, 2.5)], _cur_t32
 assert _vp32.camera.viewExtents == 12.5
 
 # 32b. CT-like sections: single offset (with -Y normal sign inversion), explicit offsets, and auto-spaced slices
@@ -6239,6 +6295,7 @@ _rvp32.camera.target = _P(0, 0, 0)
 _rvp32.camera.upVector = _P(0, 0, 1)
 _rctx32 = toolbox.ToolContext(_NS(activeViewport=_rvp32), _des32, {})
 _r32_rot = vt.capture_viewport(_rctx32, {
+    'fit': False,
     'views': [
         {'view': 'front', 'rotate': [{'axis': 'z', 'angle': '90 deg'}]},
         {'base': 'current', 'rotate': {'z': 90}},
@@ -7861,6 +7918,7 @@ try:
     }
     _res35_v1 = dsl_mod.execute(_des35, _part35_v1, group_name='VS v1')
     assert len(_res35_v1['manifest']['root_steps']) == 3
+    assert _des35.rootComponent._sks[0].isLightBulbOn is False and _des35.rootComponent._sks[0].isVisible is False
     _ver35 = {'n': 1, 'dsl': _part35_v1, **_res35_v1}
 
     # 35a. Tier 1: Parameter-only + color change -> 0 creates, 0 deletes!
@@ -8171,5 +8229,1310 @@ finally:
             sys.modules.pop(_k, None)
         else:
             sys.modules[_k] = _v
+
+# ── 36. Extrude/Revolve extents & unified plane/face selectors (extrude, revolve, sketch, mirror, shell) ──
+# 36a. Validation positive & negative checks
+_ext36_valid = {
+    'name': 'extents_valid',
+    'parameters': {'w': '20 mm', 'h': '10 mm', 'off': '2 mm'},
+    'timeline': [
+        {'op': 'sketch', 'id': 'base_sk', 'plane': 'xy', 'entities': [{'type': 'center_rectangle', 'center': [0, 0], 'width': 'w', 'height': 'w'}]},
+        {'op': 'extrude', 'id': 'base', 'sketch': 'base_sk', 'distance': 'h', 'symmetric': True, 'mode': 'new_body'},
+        {'op': 'sketch', 'id': 'top_sk', 'plane': {'feature': 'base', 'faces': 'end'}, 'offset': 'off',
+         'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': '6 mm'}]},
+        {'op': 'extrude', 'id': 'thru_cut', 'sketch': 'top_sk', 'to': 'all', 'direction': 'both', 'mode': 'cut'},
+        {'op': 'sketch', 'id': 'boss_sk', 'plane': 'top', 'entities': [{'type': 'circle', 'center': [5, 0], 'diameter': '4 mm'}]},
+        {'op': 'extrude', 'id': 'to_face_ext', 'sketch': 'boss_sk', 'from': 'xy', 'from_offset': '1 mm',
+         'to': {'feature': 'base', 'faces': 'end'}, 'to_offset': '-1 mm', 'mode': 'join'},
+        {'op': 'sketch', 'id': 'rev_sk', 'plane': 'xz', 'entities': [{'type': 'center_rectangle', 'center': [12, 0], 'width': '3 mm', 'height': '4 mm'}]},
+        {'op': 'revolve', 'id': 'rev_sym', 'sketch': 'rev_sk', 'axis': 'z', 'angle': '90 deg', 'symmetric': True, 'mode': 'new_body'},
+        {'op': 'revolve', 'id': 'rev_to1', 'sketch': 'rev_sk', 'axis': 'z', 'to': 'yz', 'mode': 'new_body'},
+        {'op': 'revolve', 'id': 'rev_to2', 'sketch': 'rev_sk', 'axis': 'z', 'to': ['xz', {'feature': 'base', 'faces': 'side', 'normal': '+x'}], 'mode': 'new_body'},
+        {'op': 'mirror', 'feature': 'to_face_ext', 'plane': {'feature': 'base', 'faces': 'side', 'normal': '+x'}, 'offset': '5 mm'},
+        {'op': 'shell', 'thickness': '1.5 mm', 'remove_faces': {'feature': 'base', 'faces': 'end'}},
+    ],
+}
+dsl_mod.validate(_ext36_valid)
+
+# Invalid combinations must fail cleanly
+for _bad_tl, _err_sub in [
+    ([{'op': 'sketch', 'id': 's', 'plane': 'xy', 'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': '5 mm'}]},
+      {'op': 'extrude', 'sketch': 's', 'distance': '5 mm', 'to': 'all', 'mode': 'new_body'}], 'either "distance" or "to"'),
+    ([{'op': 'sketch', 'id': 's', 'plane': 'xy', 'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': '5 mm'}]},
+      {'op': 'extrude', 'sketch': 's', 'mode': 'new_body'}], 'either "distance" or "to"'),
+    ([{'op': 'sketch', 'id': 's', 'plane': 'xy', 'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': '5 mm'}]},
+      {'op': 'extrude', 'sketch': 's', 'to': 'all', 'symmetric': True, 'mode': 'cut'}], 'symmetric'),
+    ([{'op': 'sketch', 'id': 's', 'plane': 'xy', 'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': '5 mm'}]},
+      {'op': 'extrude', 'sketch': 's', 'to': 'all', 'to_offset': '1 mm', 'mode': 'cut'}], 'to_offset'),
+    ([{'op': 'sketch', 'id': 's', 'plane': 'xy', 'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': '5 mm'}]},
+      {'op': 'extrude', 'sketch': 's', 'to': 'xy', 'direction': 'both', 'mode': 'cut'}], 'both'),
+    ([{'op': 'sketch', 'id': 's', 'plane': 'xy', 'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': '5 mm'}]},
+      {'op': 'extrude', 'sketch': 's', 'distance': '5 mm', 'direction': 'negative', 'mode': 'cut'}], 'direction'),
+    ([{'op': 'sketch', 'id': 's', 'plane': 'xz', 'entities': [{'type': 'center_rectangle', 'center': [10, 0], 'width': '2 mm', 'height': '2 mm'}]},
+      {'op': 'revolve', 'sketch': 's', 'axis': 'z', 'to': 'yz', 'angle': '90 deg', 'mode': 'new_body'}], 'cannot be combined'),
+    ([{'op': 'sketch', 'id': 's', 'plane': 'xz', 'entities': [{'type': 'center_rectangle', 'center': [10, 0], 'width': '2 mm', 'height': '2 mm'}]},
+      {'op': 'revolve', 'sketch': 's', 'axis': 'z', 'to': ['xy'], 'mode': 'new_body'}], 'exactly 2'),
+    ([{'op': 'sketch', 'id': 's', 'plane': '3d', 'target': 'b', 'entities': [{'type': 'polyline', 'points': [[0, 0, 0], [1, 0, 0]]}]}], 'target'),
+]:
+    try:
+        dsl_mod.validate({'parameters': {}, 'timeline': _bad_tl})
+    except ValueError as _e:
+        assert _err_sub in str(_e), f'expected {_err_sub!r} in {_e}'
+    else:
+        raise AssertionError(f'expected ValueError containing {_err_sub!r}')
+
+# 36b. Mock Fusion execution of all new extent & face-selector code paths
+_saved_adsk36 = {k: sys.modules.get(k) for k in ('adsk', 'adsk.core', 'adsk.fusion')}
+try:
+    _log36 = []
+
+    class _P36:
+        def __init__(self, x=0.0, y=0.0, z=0.0):
+            self.x, self.y, self.z = float(x), float(y), float(z)
+        @staticmethod
+        def create(x=0.0, y=0.0, z=0.0):
+            return _P36(x, y, z)
+
+    class _Col36:
+        def __init__(self, items=()):
+            self._items = list(items)
+        @staticmethod
+        def create():
+            return _Col36()
+        def add(self, x):
+            self._items.append(x)
+        @property
+        def count(self):
+            return len(self._items)
+        def item(self, i):
+            return self._items[i]
+
+    class _Face36:
+        def __init__(self, name, normal, pt, area=1.0, surf=0):
+            self.name = name
+            self.area = area
+            self.pointOnFace = _P36(*pt)
+            self.geometry = _NS(surfaceType=surf, normal=_P36(*normal), origin=_P36(*pt))
+            self.evaluator = _NS(getNormalAtPoint=lambda p: (True, _P36(*normal)))
+            self.boundingBox = _NS(minPoint=_P36(*pt), maxPoint=_P36(*pt))
+
+    class _ExtInp36:
+        def __init__(self, profs, op):
+            self.profs, self.op = profs, op
+            self.startExtent = None
+            self.calls = []
+        def setDistanceExtent(self, sym, dist):
+            self.calls.append(('distance', sym, dist))
+        def setSymmetricExtent(self, dist, full):
+            self.calls.append(('symmetric', dist, full))
+        def setOneSideExtent(self, ext, direction):
+            self.calls.append(('one_side', ext, direction))
+        def setTwoSidesExtent(self, ext1, ext2):
+            self.calls.append(('two_sides', ext1, ext2))
+
+    class _RevInp36:
+        def __init__(self, profs, axis, op):
+            self.profs, self.axis, self.op = profs, axis, op
+            self.calls = []
+        def setAngleExtent(self, sym, angle):
+            self.calls.append(('angle', sym, angle))
+        def setOneSideToExtent(self, ent):
+            self.calls.append(('to_one', ent))
+        def setTwoSideToExtent(self, e1, e2):
+            self.calls.append(('to_two', e1, e2))
+
+    _core36 = types.ModuleType('adsk.core')
+    _core36.Point3D = _P36
+    _core36.ObjectCollection = _Col36
+    _core36.ValueInput = _NS(createByString=lambda s: ('val', s))
+    _core36.SurfaceTypes = _NS(PlaneSurfaceType=0, CylinderSurfaceType=1, ConeSurfaceType=2,
+                               SphereSurfaceType=3, TorusSurfaceType=4, NurbsSurfaceType=7)
+
+    _fusion36 = types.ModuleType('adsk.fusion')
+    _fusion36.ExtentDirections = _NS(PositiveExtentDirection=0, NegativeExtentDirection=1, SymmetricExtentDirection=2)
+    _fusion36.ThroughAllExtentDefinition = _NS(create=lambda: ('ThroughAll',))
+    _fusion36.ToEntityExtentDefinition = _NS(create=lambda *a: ('ToEntity',) + a)
+    _fusion36.FromEntityStartDefinition = _NS(create=lambda ent, off: ('FromEntity', ent, off))
+    _fusion36.OffsetStartDefinition = _NS(create=lambda off: ('OffsetStart', off))
+    _fusion36.FeatureOperations = _NS(NewBodyFeatureOperation=0, JoinFeatureOperation=1,
+                                      CutFeatureOperation=2, IntersectFeatureOperation=3)
+    _fusion36.DimensionOrientations = _NS(HorizontalDimensionOrientation=0, VerticalDimensionOrientation=1)
+
+    _adsk36 = types.ModuleType('adsk')
+    _adsk36.core, _adsk36.fusion = _core36, _fusion36
+    sys.modules['adsk'], sys.modules['adsk.core'], sys.modules['adsk.fusion'] = _adsk36, _core36, _fusion36
+
+    _f_top_a = _Face36('top_a', (0, 0, 1), (0, 0, 1.0), area=2.0)
+    _f_top_b = _Face36('top_b', (0, 0, 1), (1, 0, 1.0), area=5.0)  # coplanar split piece, larger area
+    _f_bot = _Face36('bot', (0, 0, -1), (0, 0, -1.0), area=4.0)
+    _f_side_x = _Face36('side_x', (1, 0, 0), (1.0, 0, 0), area=3.0)
+    _f_tilt = _Face36('tilt', (0.7071, 0, 0.7071), (0, 0, 1.0), area=2.0)
+    _body36 = _NS(name='Body1', faces=_Col36([_f_top_a, _f_top_b, _f_bot, _f_side_x]))
+    _base_feat36 = _NS(
+        name='base',
+        faces=_Col36([_f_top_a, _f_top_b, _f_bot, _f_side_x]),
+        endFaces=_Col36([_f_top_a, _f_top_b]),
+        sideFaces=_Col36([_f_side_x]),
+        startFaces=_Col36([_f_bot]),
+        bodies=_Col36([_body36]),
+    )
+    _tilt_feat36 = _NS(name='tilt', faces=_Col36([_f_tilt]), endFaces=_Col36([_f_tilt]))
+
+    _created_planes36 = []
+    def _add_plane36(pi):
+        cp = _NS(kind='OffsetPlane', base=pi.base, offset=pi.off, isLightBulbOn=True, isVisible=True)
+        _created_planes36.append(cp)
+        return cp
+    def _plane_inp36():
+        pi = _NS(base=None, off=None)
+        pi.setByOffset = lambda b, o: (setattr(pi, 'base', b), setattr(pi, 'off', o))
+        return pi
+
+    _sk_pts36 = []
+    def _add_sk36(pl):
+        sk = _NS(
+            name='', ref_plane=pl, isLightBulbOn=True, isVisible=True,
+            origin=_P36(0, 0, 0), xDirection=_P36(1, 0, 0), yDirection=_P36(0, 1, 0),
+            profiles=_Col36([_NS()]),
+            modelToSketchSpace=lambda p: _P36(p.x, p.y, p.z),
+            sketchCurves=_NS(
+                sketchCircles=_NS(addByCenterRadius=lambda p, r: (_sk_pts36.append((sk.name, p.x, p.y, p.z)), _NS(centerSketchPoint=_NS(geometry=p)))[1]),
+                sketchLines=_NS(),
+            ),
+            sketchDimensions=_NS(addDiameterDimension=lambda *a: _NS(parameter=_NS(expression=''))),
+            geometricConstraints=_NS(addCoincident=lambda *a: None, addHorizontalPoints=lambda *a: None, addVerticalPoints=lambda *a: None),
+            originPoint=_NS(geometry=_P36(0, 0, 0)),
+        )
+        return sk
+
+    _root36 = _NS(
+        bRepBodies=_Col36([_body36]),
+        constructionPlanes=_NS(createInput=_plane_inp36, add=_add_plane36),
+        sketches=_NS(add=_add_sk36),
+        features=_NS(
+            extrudeFeatures=_NS(createInput=_ExtInp36, add=lambda inp: (_log36.append(('extrude', inp)), _NS(name='ext'))[1]),
+            revolveFeatures=_NS(createInput=_RevInp36, add=lambda inp: (_log36.append(('revolve', inp)), _NS(name='rev'))[1]),
+            mirrorFeatures=_NS(createInput=lambda ents, pl: _NS(ents=ents, plane=pl, isCombine=True),
+                               add=lambda inp: (_log36.append(('mirror', inp)), _NS(name='mir'))[1]),
+            shellFeatures=_NS(createInput=lambda col, t: _NS(col=col, insideThickness=None),
+                              add=lambda inp: (_log36.append(('shell', inp)), _NS(name='sh'))[1]),
+        ),
+    )
+
+    _sk_origin_z2 = _NS(
+        profiles=_Col36([_NS()]), isLightBulbOn=True, isVisible=True,
+        origin=_P36(0, 0, 2.0), xDirection=_P36(1, 0, 0), yDirection=_P36(0, 1, 0),
+    )
+    _base_planes36 = {'xy': _NS(name='XY', geometry=_NS(origin=_P36(0, 0, 0))),
+                      'xz': _NS(name='XZ', geometry=_NS(origin=_P36(0, 0, 0))),
+                      'yz': _NS(name='YZ', geometry=_NS(origin=_P36(0, 0, 0)))}
+    _ctx36 = _NS(
+        root=_root36,
+        sketches={'s0': _sk_origin_z2},
+        features={'base': _base_feat36, 'tilt': _tilt_feat36},
+        base_planes=_base_planes36,
+        axes_map={'x': _NS(name='X'), 'y': _NS(name='Y'), 'z': _NS(name='Z')},
+        ops={'new_body': 0, 'join': 1, 'cut': 2, 'intersect': 3},
+        world={'xy': lambda a, b: (a, b, 0.0), 'xz': lambda a, b: (a, 0.0, b), 'yz': lambda a, b: (0.0, a, b)},
+        ex=lambda v: str(v) if isinstance(v, str) else f'{v} mm',
+        cm=lambda v: float(str(v).replace('mm', '').strip()) / 10.0,
+        angle_ex=lambda v: str(v),
+        add_feature=lambda step, feat, default_id=None: _ctx36.features.__setitem__(step.get('id') or default_id or 'f', feat),
+    )
+
+    _ext_feat = dsl_mod.features.get_feature('extrude')
+    _rev_feat = dsl_mod.features.get_feature('revolve')
+    _sk_feat = dsl_mod.features.get_feature('sketch')
+    _mir_feat = dsl_mod.features.get_feature('mirror')
+    _sh_feat = dsl_mod.features.get_feature('shell')
+
+    # Extrude: symmetric distance + from_offset
+    _ext_feat.execute({'op': 'extrude', 'id': 'e_sym', 'sketch': 's0', 'distance': '10 mm', 'symmetric': True, 'from_offset': '3 mm', 'mode': 'new_body'}, _ctx36)
+    assert _log36[-1][1].startExtent == ('OffsetStart', ('val', '3 mm'))
+    assert _log36[-1][1].calls == [('symmetric', ('val', '10 mm'), True)]
+
+    # Extrude: to='all' direction='both' + from face selector (coplanar split picks largest _f_top_b!)
+    _ext_feat.execute({'op': 'extrude', 'id': 'e_all', 'sketch': 's0', 'from': {'feature': 'base', 'faces': 'end'}, 'from_offset': '2 mm',
+                       'to': 'all', 'direction': 'both', 'mode': 'cut'}, _ctx36)
+    assert _log36[-1][1].startExtent == ('FromEntity', _f_top_b, ('val', '2 mm'))
+    assert _log36[-1][1].calls == [('two_sides', ('ThroughAll',), ('ThroughAll',))]
+
+    # Extrude: to face below sketch (s0 is at z=2.0, bot is at z=-1.0) -> auto NegativeExtentDirection + to_offset
+    _ext_feat.execute({'op': 'extrude', 'id': 'e_to', 'sketch': 's0', 'to': {'feature': 'base', 'faces': 'start'}, 'to_offset': '-1 mm', 'mode': 'cut'}, _ctx36)
+    assert _log36[-1][1].calls == [('one_side', ('ToEntity', _f_bot, False, ('val', '-1 mm')), 1)]
+
+    # Non-coplanar multi-face selector must raise clear error
+    try:
+        dsl_mod.features._helpers.resolve_plane_or_face({'feature': 'base', 'faces': 'all'}, _ctx36, field='to')
+    except ValueError as _me:
+        assert 'distinct faces' in str(_me)
+    else:
+        raise AssertionError('expected ValueError for multiple non-coplanar faces')
+
+    # Revolve: symmetric angle (passes half-angle to Fusion), to one entity, to two entities
+    _rev_feat.execute({'op': 'revolve', 'id': 'r_sym', 'sketch': 's0', 'axis': 'z', 'angle': '90 deg', 'symmetric': True, 'mode': 'new_body'}, _ctx36)
+    assert _log36[-1][1].calls == [('angle', True, ('val', '(90 deg) / 2'))]
+    _rev_feat.execute({'op': 'revolve', 'id': 'r_to1', 'sketch': 's0', 'axis': 'z', 'to': 'yz', 'mode': 'new_body'}, _ctx36)
+    assert _log36[-1][1].calls == [('to_one', _base_planes36['yz'])]
+    _rev_feat.execute({'op': 'revolve', 'id': 'r_to2', 'sketch': 's0', 'axis': 'z', 'to': ['xy', {'feature': 'base', 'faces': 'side', 'normal': '+x'}], 'mode': 'new_body'}, _ctx36)
+    assert _log36[-1][1].calls == [('to_two', _base_planes36['xy'], _f_side_x)]
+
+    # Sketch on axis-aligned face with offset + sketch on tilted face
+    _sk_feat.execute({'op': 'sketch', 'id': 'sk_face', 'plane': {'feature': 'base', 'faces': 'end'}, 'offset': '2 mm',
+                      'entities': [{'type': 'circle', 'center': [3, 4], 'diameter': '2 mm'}]}, _ctx36)
+    assert _created_planes36[-1].base is _f_top_b and _created_planes36[-1].isLightBulbOn is False and _created_planes36[-1].isVisible is False
+    assert _ctx36.sketches['sk_face'].isLightBulbOn is False and _ctx36.sketches['sk_face'].isVisible is False
+    _sk_feat.execute({'op': 'sketch', 'id': 'sk_tilt', 'plane': {'feature': 'tilt', 'faces': 'end'},
+                      'entities': [{'type': 'circle', 'center': [1, 2], 'diameter': '2 mm'}]}, _ctx36)
+    assert _ctx36.sketches['sk_tilt'].ref_plane is _f_tilt
+
+    # Mirror across face_object with offset (and offset plane hidden!)
+    _mir_feat.execute({'op': 'mirror', 'feature': 'e_sym', 'plane': {'feature': 'base', 'faces': 'side', 'normal': '+x'}, 'offset': '5 mm'}, _ctx36)
+    assert _created_planes36[-1].base is _f_side_x and _created_planes36[-1].offset == ('val', '5 mm') and _created_planes36[-1].isVisible is False
+    assert _log36[-1][0] == 'mirror' and _log36[-1][1].plane is _created_planes36[-1]
+
+    # Shell with feature face_object selector
+    _sh_feat.execute({'op': 'shell', 'thickness': '1.5 mm', 'remove_faces': {'feature': 'base', 'faces': 'end'}}, _ctx36)
+    assert _log36[-1][0] == 'shell' and _log36[-1][1].col.count == 2
+
+    # 36c. update_step / sync_step / extract_step for extents & face-plane sketches
+    _p_dist = _NS(expression='10 mm')
+    _p_toff = _NS(expression='-1 mm')
+    _p_foff = _NS(expression='2 mm')
+    _ent_sym = _NS(symmetricExtent=_NS(objectType='adsk::fusion::SymmetricExtentDefinition', distance=_p_dist),
+                   extentOne=_NS(objectType='adsk::fusion::SymmetricExtentDefinition', distance=_p_dist),
+                   startExtent=_NS(objectType='adsk::fusion::OffsetStartDefinition', offset=_p_foff),
+                   operation=0, name='sym_ext')
+    _u_calls36 = []
+    _uctx36 = _NS(
+        cm=lambda v: float(str(v).replace('mm', '').strip()) / 10.0,
+        ex=lambda v: str(v),
+        angle_ex=lambda v: str(v),
+        set_param=lambda ent, paths, expr, **kw: (_u_calls36.append((paths[0], expr)), True)[1],
+    )
+    assert _ext_feat.update_step(
+        {'op': 'extrude', 'sketch': 's0', 'distance': '10 mm', 'symmetric': True, 'from_offset': '2 mm'},
+        {'op': 'extrude', 'sketch': 's0', 'distance': '14 mm', 'symmetric': True, 'from_offset': '3 mm'},
+        _ent_sym, _uctx36,
+    ) is True
+    assert (('symmetricExtent', 'distance'), '14 mm') in _u_calls36 and (('startExtent', 'offset'), '3 mm') in _u_calls36
+
+    _u_calls36.clear()
+    assert _ext_feat.update_step(
+        {'op': 'extrude', 'sketch': 's0', 'to': 'top', 'to_offset': '-1 mm'},
+        {'op': 'extrude', 'sketch': 's0', 'to': 'top', 'to_offset': '-2 mm'},
+        _NS(extentOne=_NS(offset=_p_toff)), _uctx36,
+    ) is True
+    assert _u_calls36 == [(('extentOne', 'offset'), '-2 mm')]
+
+    _u_calls36.clear()
+    assert _rev_feat.update_step(
+        {'op': 'revolve', 'sketch': 's0', 'angle': '90 deg', 'symmetric': True},
+        {'op': 'revolve', 'sketch': 's0', 'angle': '120 deg', 'symmetric': True},
+        _NS(), _uctx36,
+    ) is True
+    assert _u_calls36 == [(('extentDefinition', 'angle'), '(120 deg) / 2')]
+
+    # sync_sketch on a face-plane sketch preserves face selector without crashing
+    _fsk_step = {'op': 'sketch', 'id': 'fsk', 'plane': {'feature': 'base', 'faces': 'end'},
+                 'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': '4 mm'}]}
+    _fsk_live = _NS(
+        is3D=False, referencePlane=_NS(name='Face'), origin=_P36(0, 0, 1.0),
+        xDirection=_P36(1, 0, 0), yDirection=_P36(0, 1, 0),
+        sketchToModelSpace=lambda p: _P36(p.x, p.y, 1.0),
+        sketchCurves=_NS(
+            sketchCircles=_Col36([_NS(isConstruction=False, centerSketchPoint=_NS(geometry=_P36(0, 0, 0)), radius=0.2)]),
+            sketchLines=_Col36([]), sketchArcs=_Col36([]), sketchFittedSplines=_Col36([]),
+        ),
+    )
+    import sync as _sync36
+    _sync36._sync_sketch_step(_fsk_step, _fsk_live, _NS(allParameters=_Col36([])), {}, lambda s: s)
+    assert _fsk_step['plane'] == {'feature': 'base', 'faces': 'end'} and 'offset' not in _fsk_step
+finally:
+    for _k, _v in _saved_adsk36.items():
+        if _v is None:
+            sys.modules.pop(_k, None)
+        else:
+            sys.modules[_k] = _v
+
+# ── 37. Viewport capture preserves Perspective with Ortho Faces & camera extents/angle ──
+class _BuggyFusionCam37:
+    """Simulates Fusion's API quirk: reading viewport.camera returns cameraType=1 even when UI is mode 2."""
+    def __init__(self, cam_type=1, persp_angle=0.52, ortho_ext=None):
+        self.eye = _P(5.0, -5.0, 5.0)
+        self.target = _P(0.0, 0.0, 0.0)
+        self.upVector = _P(0.0, 0.0, 1.0)
+        self.cameraType = cam_type
+        self.perspectiveAngle = persp_angle
+        self._viewExtents = 10.0
+        self.viewExtents_writes = 0
+        self._ortho_ext = ortho_ext
+        self.setExtents_calls = []
+        self.isFitView = False
+        self.isSmoothTransition = False
+
+    @property
+    def viewExtents(self):
+        return self._viewExtents
+
+    @viewExtents.setter
+    def viewExtents(self, v):
+        self.viewExtents_writes += 1
+        self._viewExtents = v
+
+    def getExtents(self):
+        if self._ortho_ext is not None:
+            return (True, self._ortho_ext[0], self._ortho_ext[1])
+        return (False, 0.0, 0.0)
+
+    def setExtents(self, w, h):
+        self.setExtents_calls.append((w, h))
+        self._ortho_ext = (w, h)
+        return True
+
+
+class _TrackedVP37:
+    def __init__(self, cam):
+        self._cam = cam
+        self.assigned_types = []
+
+    @property
+    def camera(self):
+        return self._cam
+
+    @camera.setter
+    def camera(self, c):
+        self.assigned_types.append(c.cameraType)
+        self._cam = c
+
+    def fit(self):
+        return True
+
+    def refresh(self):
+        return True
+
+    def saveAsImageFile(self, path, w, h):
+        pathlib.Path(path).write_bytes(b'\x89PNG\r\n\x1a\nFAKEPNG')
+        return True
+
+
+# 37a. UI ListControlDefinition reports Perspective with Ortho Faces while camera.cameraType lies (=1)
+_cam37a = _BuggyFusionCam37(cam_type=1, persp_angle=0.61)
+_vp37a = _TrackedVP37(_cam37a)
+_list_items37 = _NS(
+    count=3,
+    item=lambda i: [
+        _NS(name='Orthographic', isSelected=False),
+        _NS(name='Perspective', isSelected=False),
+        _NS(name='Perspective with Ortho Faces', isSelected=True),
+    ][i],
+)
+_ui37a = _NS(
+    commandDefinitions=_NS(
+        itemById=lambda cid: _NS(id=cid, name='Camera', controlDefinition=_NS(listItems=_list_items37))
+        if cid == 'ViewCameraCommand' else None
+    ),
+)
+vt.capture_viewport(toolbox.ToolContext(_NS(activeViewport=_vp37a, userInterface=_ui37a), FF.design, {}),
+                    {'views': ['iso', 'front']})
+# During capture: pure Perspective (1) for iso, pure Orthographic (0) for flat front, then restored to mode 2!
+assert _vp37a.assigned_types == [1, 0, 2], _vp37a.assigned_types
+assert _cam37a.cameraType == 2 and abs(_cam37a.perspectiveAngle - 0.61) < 1e-9
+assert _cam37a.viewExtents_writes == 0, 'must not write retired viewExtents on perspective camera'
+
+# 37b. NavToolbar nested CheckBoxControlDefinition detection
+_cam37b = _BuggyFusionCam37(cam_type=1, persp_angle=0.55)
+_vp37b = _TrackedVP37(_cam37b)
+_chk_ctrl37 = _NS(
+    id='CameraPerspectiveWithOrthoFaces', name='Perspective with Ortho Faces',
+    commandDefinition=_NS(id='CameraPerspectiveWithOrthoFaces', name='Perspective with Ortho Faces',
+                          controlDefinition=_NS(isChecked=True, name='Perspective with Ortho Faces')),
+)
+_cam_dd37 = _NS(id='CameraDropDown', name='Camera', controls=_NS(count=1, item=lambda i: _chk_ctrl37))
+_disp_dd37 = _NS(id='DisplaySettingsDropDown', name='Display Settings', controls=_NS(count=1, item=lambda i: _cam_dd37))
+_nav37 = _NS(controls=_NS(count=1, item=lambda i: _disp_dd37))
+_ui37b = _NS(commandDefinitions=_NS(itemById=lambda cid: None),
+             toolbars=_NS(itemById=lambda tid: _nav37 if tid == 'NavToolbar' else None))
+vt.capture_viewport(toolbox.ToolContext(_NS(activeViewport=_vp37b, userInterface=_ui37b), FF.design, {}),
+                    {'views': ['top']})
+assert _vp37b.assigned_types == [0, 2], _vp37b.assigned_types
+
+# 37c. Orthographic camera preserves cameraType=0 and restores extents via setExtents()
+_cam37c = _BuggyFusionCam37(cam_type=0, ortho_ext=(12.5, 9.0))
+_vp37c = _TrackedVP37(_cam37c)
+vt.capture_viewport(toolbox.ToolContext(_NS(activeViewport=_vp37c), FF.design, {}), {'views': ['iso']})
+assert _vp37c.assigned_types and all(t == 0 for t in _vp37c.assigned_types), _vp37c.assigned_types
+assert _cam37c.setExtents_calls[-1] == (12.5, 9.0) and len(_cam37c.setExtents_calls) == 2, _cam37c.setExtents_calls
+
+# 37d. Corrupted tiny perspectiveAngle (Fusion ortho-face artifact) cannot explode eye distance to 100x
+_cam37d = _BuggyFusionCam37(cam_type=1, persp_angle=0.06)  # ~3.4 deg artifact
+_vp37d = _TrackedVP37(_cam37d)
+vt.capture_viewport(toolbox.ToolContext(_NS(activeViewport=_vp37d), FF.design, {}), {'views': ['iso']})
+assert abs(_cam37d.perspectiveAngle - math.radians(35.0)) < 1e-6, _cam37d.perspectiveAngle
+
+# 37e. Fresh Camera.create() + Fusion mode-switch quirk: setExtents ignored on first Persp->Ortho assignment,
+# honored on second assignment; untouched orig_cam restored on exit without creating a bare Camera.create()!
+_orig_cam37e = _BuggyFusionCam37(cam_type=1, persp_angle=0.58)
+_orig_cam37e.eye = _P(3.0, -4.0, 5.0)
+class _ModeSwitchVP37:
+    def __init__(self, cam):
+        self._cam = cam
+        self.live_extents = (1.0, 1.0)
+        self.saved_extents = []
+        self.restored_cam = None
+    @property
+    def camera(self):
+        return self._cam
+    @camera.setter
+    def camera(self, c):
+        prev_t = self._cam.cameraType
+        self._cam = c
+        # Simulate Fusion ignoring setExtents on the very first Persp->Ortho transition!
+        if c.cameraType == 0 and prev_t == 0 and c._ortho_ext is not None:
+            self.live_extents = c._ortho_ext
+        elif c.cameraType == 0 and prev_t != 0:
+            self.live_extents = (1.0, 1.0)  # ignored on transition!
+        self.restored_cam = c
+    def fit(self): return True
+    def refresh(self): return True
+    def saveAsImageFile(self, path, w, h):
+        self.saved_extents.append((self._cam.cameraType, self.live_extents))
+        pathlib.Path(path).write_bytes(b'\x89PNG\r\n\x1a\nFAKEPNG')
+        return True
+
+_vp37e = _ModeSwitchVP37(_orig_cam37e)
+_saved_new_cam37 = vt._new_camera
+vt._new_camera = lambda vp: (_BuggyFusionCam37(cam_type=1, persp_angle=0.52), True)
+try:
+    vt.capture_viewport(
+        toolbox.ToolContext(_NS(activeViewport=_vp37e, userInterface=_ui37a), FF.design, {}),
+        {'views': ['iso', 'back', 'right']},
+    )
+finally:
+    vt._new_camera = _saved_new_cam37
+# Shot 0 (iso): Perspective (1); Shot 1 (back): Orthographic (0) with REAL extents (NOT 1.0, 1.0!); Shot 2 (right): Ortho (0)
+assert _vp37e.saved_extents[0][0] == 1
+assert _vp37e.saved_extents[1][0] == 0 and _vp37e.saved_extents[1][1] != (1.0, 1.0), _vp37e.saved_extents
+assert _vp37e.saved_extents[2][0] == 0 and _vp37e.saved_extents[2][1] != (1.0, 1.0), _vp37e.saved_extents
+# Restored exact untouched orig_cam object with cameraType=2 and original eye (3, -4, 5)
+assert _vp37e.restored_cam is _orig_cam37e and _orig_cam37e.cameraType == 2
+assert (_orig_cam37e.eye.x, _orig_cam37e.eye.y, _orig_cam37e.eye.z) == (3.0, -4.0, 5.0)
+
+# ── 38. Stale user parameter cleanup across dependency chains (RuntimeError & isDeletable retry) ──
+class _DepParam38:
+    def __init__(self, store, name, deps=(), locked=False, use_is_deletable=False):
+        self._store = store
+        self.name = name
+        self._deps = set(deps)  # names of parameters that reference `self`
+        self._locked = locked
+        self._use_is_deletable = use_is_deletable
+
+    def _has_live_dependents(self):
+        return self._locked or any(d in self._store for d in self._deps)
+
+    @property
+    def isDeletable(self):
+        if self._use_is_deletable:
+            return not self._has_live_dependents()
+        return True  # simulate Fusion where isDeletable isn't checked and deleteMe() raises RuntimeError
+
+    def deleteMe(self):
+        if self._has_live_dependents():
+            raise RuntimeError(f'3 : parameter {self.name} is referenced by another parameter')
+        self._store.pop(self.name, None)
+        return True
+
+
+_pstore38 = {}
+_pstore38['a'] = _DepParam38(_pstore38, 'a', deps=('b',))
+_pstore38['b'] = _DepParam38(_pstore38, 'b', deps=('c',), use_is_deletable=True)
+_pstore38['c'] = _DepParam38(_pstore38, 'c', deps=())
+_pstore38['manual_ref'] = _DepParam38(_pstore38, 'manual_ref', locked=True)
+_pstore38['keep_me'] = _DepParam38(_pstore38, 'keep_me')
+_des38 = _NS(userParameters=_NS(itemByName=lambda n: _pstore38.get(n)))
+
+# Pass in worst-case order ['c', 'b', 'a', 'manual_ref'] so reversed() hits 'a' before 'b' before 'c'!
+_del_n38 = dsl_mod.delete_user_params(_des38, ['c', 'b', 'a', 'manual_ref'])
+assert _del_n38 == 3, _del_n38
+assert set(_pstore38.keys()) == {'manual_ref', 'keep_me'}, set(_pstore38.keys())
+
+# 38b. apply_delta cleans up both removed DSL params and orphaned prev['param_map'] entries
+_pstore38b = {}
+_pstore38b['kept'] = _DepParam38(_pstore38b, 'kept')
+_pstore38b['old_base'] = _DepParam38(_pstore38b, 'old_base', deps=('old_derived',))
+_pstore38b['old_derived'] = _DepParam38(_pstore38b, 'old_derived', deps=())
+_pstore38b['orphan_v1'] = _DepParam38(_pstore38b, 'orphan_v1')
+for _p38b in _pstore38b.values():
+    _p38b.expression = '10 mm'
+    _p38b.unit = 'mm'
+_sk38b = _NS(entityToken='tok_sk38b', isValid=True, healthState=0)
+_tl38b = _NS(count=1, markerPosition=1, item=lambda i: _NS(isGroup=False, entity=_sk38b),
+             timelineGroups=_NS(count=0, item=lambda i: None), moveToEnd=lambda: None)
+_des38b = _NS(
+    designType=0,
+    rootComponent=_NS(bRepBodies=_Coll([])),
+    timeline=_tl38b,
+    userParameters=_NS(count=len(_pstore38b), itemByName=lambda n: _pstore38b.get(n)),
+    unitsManager=_NS(evaluateExpression=lambda e, u='mm': 1.0, isValidExpression=lambda e, u='mm': True),
+    findEntityByToken=lambda tok: [_sk38b] if tok == 'tok_sk38b' else [],
+)
+_step38b = [{'op': 'sketch', 'id': 's1', 'plane': 'xy', 'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': 'kept'}]}]
+_old38b = {'name': 'p38', 'parameters': {'kept': '10 mm', 'old_base': '5 mm', 'old_derived': 'old_base * 2'}, 'timeline': list(_step38b)}
+_new38b = {'name': 'p38', 'parameters': {'kept': '12 mm'}, 'timeline': list(_step38b)}
+_prev38b = {
+    'n': 2, 'dsl': _old38b, 'group_name': None,
+    'param_map': {'kept': 'kept', 'old_base': 'old_base', 'old_derived': 'old_derived', 'ghost': 'orphan_v1'},
+    'manifest': {
+        'root_steps': [{'tokens': ['tok_sk38b'], 'primary_token': 'tok_sk38b', 'step_id': 's1', 'is_sketch': True}],
+        'components': {}, 'joints_group': None, 'joint_tokens': [],
+    },
+}
+_saved_adsk38b = {k: sys.modules.get(k) for k in ('adsk', 'adsk.core', 'adsk.fusion')}
+try:
+    _m_c38b = types.ModuleType('adsk.core')
+    _m_f38b = types.ModuleType('adsk.fusion')
+    _m_f38b.DesignTypes = _NS(ParametricDesignType=0)
+    _m_f38b.FeatureOperations = _NS(NewBodyFeatureOperation=0, JoinFeatureOperation=1, CutFeatureOperation=2, IntersectFeatureOperation=3)
+    _m_f38b.FeatureHealthStates = _NS(HealthyFeatureHealthState=0, WarningFeatureHealthState=1, ErrorFeatureHealthState=2)
+    _m_a38b = types.ModuleType('adsk')
+    _m_a38b.core, _m_a38b.fusion = _m_c38b, _m_f38b
+    sys.modules['adsk'], sys.modules['adsk.core'], sys.modules['adsk.fusion'] = _m_a38b, _m_c38b, _m_f38b
+    _res38b = dsl_mod.apply_delta(_des38b, _prev38b, _new38b, group_name=None)
+    assert set(_pstore38b.keys()) == {'kept'} and _pstore38b['kept'].expression == '12 mm', set(_pstore38b.keys())
+    assert _res38b['param_map'] == {'kept': 'kept'}
+finally:
+    for _k, _v in _saved_adsk38b.items():
+        if _v is None:
+            sys.modules.pop(_k, None)
+        else:
+            sys.modules[_k] = _v
+
+# ── 39. Aspect-aware automatic bbox autofit & optional focus framing ──
+# 39a. Off-origin tall part (like MiniCNC-Laser: X=-4..4, Y=-4..4, Z=-3..11 cm) across iso/front/right/top
+_laser_b39 = _NS(name='LaserBody', isVisible=True, boundingBox=_NS(minPoint=_P(-4, -4, -3), maxPoint=_P(4, 4, 11)))
+_sw_occ39 = _NS(
+    name='z_endstop_h:1', fullPathName='z_endstop_h:1', isVisible=True,
+    component=_NS(name='Sub-Mini Microswitch'),
+    boundingBox=_NS(minPoint=_P(-2.3, -4.2, 19.3), maxPoint=_P(-1.1, -3.6, 20.6)),
+)
+_frame_occ39 = _NS(
+    name='FrameColumn:1', fullPathName='FrameColumn:1', isVisible=True,
+    component=_NS(name='FrameColumn'),
+    boundingBox=_NS(minPoint=_P(-6, -12, 0), maxPoint=_P(6, 5, 30.1)),
+)
+_des39_laser = _NS(rootComponent=_NS(bRepBodies=_Coll([_laser_b39]), allOccurrences=_Coll([])))
+_des39_asm = _NS(rootComponent=_NS(bRepBodies=_Coll([]), allOccurrences=_Coll([_frame_occ39, _sw_occ39])))
+
+_snaps39 = []
+class _CapVP39(_TrackedVP37):
+    def saveAsImageFile(self, path, w, h):
+        c = self.camera
+        _snaps39.append((
+            (c.target.x, c.target.y, c.target.z),
+            (c.eye.x, c.eye.y, c.eye.z),
+            (c.upVector.x, c.upVector.y, c.upVector.z),
+            w, h,
+        ))
+        return super().saveAsImageFile(path, w, h)
+
+_cam39 = _BuggyFusionCam37(cam_type=2, persp_angle=math.radians(35.0))
+_vp39 = _CapVP39(_cam39)
+vt.capture_viewport(
+    toolbox.ToolContext(_NS(activeViewport=_vp39), _des39_laser, {}),
+    {'views': ['iso', 'front', 'right', 'top'], 'width': 800, 'height': 600},
+)
+assert len(_snaps39) == 4
+for _tgt39, _eye39, _up39, _w39, _h39 in _snaps39:
+    # Target centered on laser bbox center (0, 0, 4.0) — NOT stuck at (0, 0, 0)!
+    assert tuple(round(v, 3) for v in _tgt39) == (0.0, 0.0, 4.0), _tgt39
+    # Every corner of the 3D box must project strictly inside the 800x600 frustum (|ndc_x| < 1, |ndc_y| < 1)
+    _ex, _ey, _ez = _eye39[0] - _tgt39[0], _eye39[1] - _tgt39[1], _eye39[2] - _tgt39[2]
+    _dist39 = math.sqrt(_ex * _ex + _ey * _ey + _ez * _ez)
+    _e39 = (_ex / _dist39, _ey / _dist39, _ez / _dist39)
+    _u39 = _up39
+    _r39 = (_u39[1] * _e39[2] - _u39[2] * _e39[1], _u39[2] * _e39[0] - _u39[0] * _e39[2], _u39[0] * _e39[1] - _u39[1] * _e39[0])
+    _tan39 = math.tan(math.radians(35.0) / 2.0)
+    _asp39 = _w39 / _h39
+    for _px in (-4.0, 4.0):
+        for _py in (-4.0, 4.0):
+            for _pz in (-3.0, 11.0):
+                _vx, _vy, _vz = _px - _tgt39[0], _py - _tgt39[1], _pz - _tgt39[2]
+                _cx_k = _vx * _r39[0] + _vy * _r39[1] + _vz * _r39[2]
+                _cy_k = _vx * _u39[0] + _vy * _u39[1] + _vz * _u39[2]
+                _cz_k = _vx * _e39[0] + _vy * _e39[1] + _vz * _e39[2]
+                _depth = _dist39 - _cz_k
+                assert _depth > 0.5, f'camera too close or inside part: depth={_depth}'
+                assert abs(_cy_k) / (_depth * _tan39) < 0.92, 'vertical corner clipped'
+                assert abs(_cx_k) / (_depth * _tan39 * _asp39) < 0.92, 'horizontal corner clipped'
+# Top view eye sits well above Z=11 cm top face!
+assert _snaps39[3][1][2] > 20.0, _snaps39[3][1]
+
+# 39b. Wide part in narrow 4:3 image (orthographic mode) sets extents covering full width with padding
+_wide_b39 = _NS(name='WideStage', isVisible=True, boundingBox=_NS(minPoint=_P(-15, -2, 0), maxPoint=_P(15, 2, 3)))  # 30cm wide x 3cm tall
+_des39_wide = _NS(rootComponent=_NS(bRepBodies=_Coll([_wide_b39]), allOccurrences=_Coll([])))
+_cam39_o = _BuggyFusionCam37(cam_type=0, ortho_ext=(10.0, 10.0))
+_vp39_o = _CapVP39(_cam39_o)
+vt.capture_viewport(toolbox.ToolContext(_NS(activeViewport=_vp39_o), _des39_wide, {}), {'views': ['front'], 'width': 800, 'height': 600})
+assert _cam39_o.setExtents_calls[0][0] >= 30.0 * 1.14, _cam39_o.setExtents_calls  # full 30 cm width + ~15% pad!
+
+# 39c. Optional focus zooms tightly onto a small sub-component on a 301 mm assembly
+_snaps39.clear()
+_cam39_f = _BuggyFusionCam37(cam_type=2, persp_angle=math.radians(35.0))
+_vp39_f = _CapVP39(_cam39_f)
+_fres39 = vt.capture_viewport(
+    toolbox.ToolContext(_NS(activeViewport=_vp39_f), _des39_asm, {}),
+    {'views': ['back'], 'focus': 'z_endstop_h'},
+)
+assert _fres39['focus'] == 'z_endstop_h'
+_ftgt39, _feye39 = _snaps39[0][0], _snaps39[0][1]
+assert abs(_ftgt39[0] - (-1.7)) < 1e-6 and abs(_ftgt39[2] - 19.95) < 1e-6, _ftgt39
+# Tight ortho extents (<2 cm tall for 1.3 cm switch vs >34 cm for full 30.1 cm frame!)
+assert _cam39_f.setExtents_calls and _cam39_f.setExtents_calls[0][1] < 2.0, _cam39_f.setExtents_calls
+
+# 39d. Explicit mm region focus & unknown focus error
+_snaps39.clear()
+vt.capture_viewport(
+    toolbox.ToolContext(_NS(activeViewport=_vp39_f), _des39_asm, {}),
+    {'views': ['iso'], 'focus': {'center': [-17, -40, 200], 'radius': 15}},
+)
+assert tuple(round(v, 3) for v in _snaps39[0][0]) == (-1.7, -4.0, 20.0), _snaps39[0][0]
+try:
+    vt.capture_viewport(toolbox.ToolContext(_NS(activeViewport=_vp39_f), _des39_asm, {}), {'views': ['iso'], 'focus': 'nonexistent_part'})
+except toolbox.ToolError as _fe39:
+    assert 'did not match' in str(_fe39)
+else:
+    raise AssertionError('expected ToolError for nonexistent focus target')
+
+# ── 40. Save-stability in apply_delta: parent joints deleted BEFORE occurrences + healthState guard ──
+_saved_adsk40 = {k: sys.modules.get(k) for k in ('adsk', 'adsk.core', 'adsk.fusion')}
+try:
+    _core40 = types.ModuleType('adsk.core')
+    _fusion40 = types.ModuleType('adsk.fusion')
+    _fusion40.FeatureHealthStates = _NS(HealthyFeatureHealthState=0, WarningFeatureHealthState=1, ErrorFeatureHealthState=2)
+    _fusion40.DesignTypes = _NS(ParametricDesignType=0)
+    _fusion40.FeatureOperations = _NS(NewBodyFeatureOperation=0, JoinFeatureOperation=1, CutFeatureOperation=2, IntersectFeatureOperation=3)
+    _fusion40.ExtentDirections = _NS(PositiveExtentDirection=0, NegativeExtentDirection=1)
+    _adsk40 = types.ModuleType('adsk')
+    _adsk40.core, _adsk40.fusion = _core40, _fusion40
+    sys.modules['adsk'], sys.modules['adsk.core'], sys.modules['adsk.fusion'] = _adsk40, _core40, _fusion40
+
+    # Verify _has_structural_occ_change triggers pre-deletion of parent joints before component removal
+    _del_order40 = []
+    class _TrackedEnt40:
+        def __init__(self, tok, kind, health=0):
+            self.entityToken = tok
+            self.kind = kind
+            self.name = tok
+            self.healthState = health
+            self.isValid = True
+        def deleteMe(self, *a):
+            _del_order40.append((self.kind, self.entityToken))
+            self.isValid = False
+            return True
+
+    _ent_map40 = {}
+    def _reg40(tok, kind, health=0):
+        e = _TrackedEnt40(tok, kind, health)
+        _ent_map40[tok] = e
+        return e
+
+    _e_occ_a = _reg40('occ_a', 'Occurrence')
+    _e_occ_b = _reg40('occ_b', 'Occurrence')
+    _e_comp_a = _reg40('comp_a', 'Component')
+    _e_comp_b = _reg40('comp_b', 'Component')
+    _e_occ_a.component = _e_comp_a
+    _e_occ_b.component = _e_comp_b
+    _e_comp_a.bRepBodies = _Coll([])
+    _e_comp_b.bRepBodies = _Coll([])
+    _e_rg = _reg40('rg_1', 'RigidGroup')
+    _e_sk_a = _reg40('sk_a', 'Sketch')
+    _e_ext_a = _reg40('ext_a', 'Extrude')
+    _tl_items40 = [_NS(isGroup=False, entity=e) for e in (_e_occ_a, _e_sk_a, _e_ext_a, _e_occ_b, _e_rg)]
+    _tl40 = _NS(
+        count=len(_tl_items40), markerPosition=len(_tl_items40),
+        item=lambda i: _tl_items40[i],
+        timelineGroups=_NS(count=0, item=lambda i: None, add=lambda a, b: _NS(name='')),
+        moveToEnd=lambda: None,
+    )
+    _root40 = _NS(
+        xYConstructionPlane=_NS(name='XY'), xZConstructionPlane=_NS(name='XZ'), yZConstructionPlane=_NS(name='YZ'),
+        xConstructionAxis=_NS(name='X'), yConstructionAxis=_NS(name='Y'), zConstructionAxis=_NS(name='Z'),
+        bRepBodies=_Coll([]), occurrences=_Coll([_e_occ_a, _e_occ_b]),
+        rigidGroups=_NS(createInput=lambda *a: _NS(), add=lambda *a: _reg40('rg_new', 'RigidGroup')),
+    )
+    _des40 = _NS(
+        designType=0, rootComponent=_root40, timeline=_tl40,
+        userParameters=_NS(count=0, itemByName=lambda n: None),
+        unitsManager=_NS(evaluateExpression=lambda e, u='mm': 1.0, isValidExpression=lambda e, u='mm': True),
+        findEntityByToken=lambda tok: [_ent_map40[tok]] if tok in _ent_map40 and _ent_map40[tok].isValid else [],
+    )
+    _box40 = [
+        {'op': 'sketch', 'id': 's', 'plane': 'xy', 'entities': [{'type': 'center_rectangle', 'center': [0, 0], 'width': '10 mm', 'height': '10 mm'}]},
+        {'op': 'extrude', 'id': 'e', 'sketch': 's', 'distance': '10 mm', 'mode': 'new_body'},
+    ]
+    _old40 = {
+        'name': 'asm40', 'parameters': {}, 'timeline': [],
+        'components': [
+            {'id': 'a', 'name': 'A', 'timeline': list(_box40)},
+            {'id': 'b', 'name': 'B', 'timeline': list(_box40)},
+        ],
+        'instances': [{'id': 'a1', 'component': 'a'}, {'id': 'b1', 'component': 'b'}],
+        'joints': [{'id': 'rg', 'type': 'rigid_group', 'parts': ['a1', 'b1']}],
+    }
+    _new40 = {
+        'name': 'asm40', 'parameters': {}, 'timeline': [],
+        'components': [{'id': 'a', 'name': 'A', 'timeline': list(_box40)}],
+        'instances': [{'id': 'a1', 'component': 'a'}],
+        'joints': [],
+    }
+    _prev40 = {
+        'n': 1, 'dsl': _old40, 'group_name': 'VS v1', 'param_map': {},
+        'manifest': {
+            'root_steps': [],
+            'components': {
+                'a': {'comp_token': 'comp_a', 'group_name': None, 'occ_tokens': ['occ_a'], 'occ_count': 1,
+                      'steps': [{'tokens': ['sk_a'], 'primary_token': 'sk_a', 'step_id': 's', 'is_sketch': True},
+                                {'tokens': ['ext_a'], 'primary_token': 'ext_a', 'step_id': 'e', 'is_sketch': False}],
+                      'has_sub': False, 'sub_occ_tree': {}},
+                'b': {'comp_token': 'comp_b', 'group_name': None, 'occ_tokens': ['occ_b'], 'occ_count': 1,
+                      'steps': [], 'has_sub': False, 'sub_occ_tree': {}},
+            },
+            'joints_group': None, 'joint_tokens': ['rg_1'],
+        },
+    }
+    dsl_mod.apply_delta(_des40, _prev40, _new40, group_name='VS v2')
+    # RigidGroup MUST be deleted BEFORE removed component Occurrence!
+    assert _del_order40 == [('RigidGroup', 'rg_1'), ('Occurrence', 'occ_b')], _del_order40
+
+    # Post-delta health check must raise DeltaFallback if any timeline entity is in ErrorFeatureHealthState (2)
+    _e_ext_a.healthState = 2
+    _e_occ_b.isValid = True
+    _e_rg.isValid = True
+    try:
+        dsl_mod.apply_delta(_des40, _prev40, _new40, group_name='VS v3')
+    except dsl_mod.DeltaFallback as _hf:
+        assert 'error state' in str(_hf)
+    else:
+        raise AssertionError('expected DeltaFallback on ErrorFeatureHealthState')
+
+    # 40b. Nested sub-assembly grandchild removal deletes TOP-LEVEL RigidGroup BEFORE deleting grandchild!
+    _del_order40.clear()
+    _e_ext_a.healthState = 0
+    _e_sub_occ = _reg40('sub_occ', 'Occurrence')
+    _e_sub_comp = _reg40('sub_comp', 'Component')
+    _e_sub_occ.component = _e_sub_comp
+    _e_gc1 = _reg40('gc1_occ', 'Occurrence')
+    _e_gc1_c = _reg40('gc1_comp', 'Component')
+    _e_gc1.component = _e_gc1_c
+    _e_gc1_c.bRepBodies = _Coll([])
+    _e_gc2 = _reg40('gc2_occ', 'Occurrence')
+    _e_gc2_c = _reg40('gc2_comp', 'Component')
+    _e_gc2.component = _e_gc2_c
+    _e_gc2_c.bRepBodies = _Coll([])
+    _e_sub_comp.bRepBodies = _Coll([])
+    _e_sub_comp.occurrences = _Coll([_e_gc1, _e_gc2])
+    _e_top_rg = _reg40('top_rg', 'RigidGroup')
+    _e_sub_sk = _reg40('gc1_sk', 'Sketch')
+    _e_sub_ex = _reg40('gc1_ex', 'Extrude')
+    _tl_items40b = [_NS(isGroup=False, entity=e) for e in (_e_sub_occ, _e_gc1, _e_sub_sk, _e_sub_ex, _e_gc2, _e_top_rg)]
+    _tl40b = _NS(
+        count=len(_tl_items40b), markerPosition=len(_tl_items40b),
+        item=lambda i: _tl_items40b[i],
+        timelineGroups=_NS(count=0, item=lambda i: None, add=lambda a, b: _NS(name='')),
+        moveToEnd=lambda: None,
+    )
+    _des40b = _NS(
+        designType=0,
+        rootComponent=_NS(
+            xYConstructionPlane=_NS(name='XY'), xZConstructionPlane=_NS(name='XZ'), yZConstructionPlane=_NS(name='YZ'),
+            xConstructionAxis=_NS(name='X'), yConstructionAxis=_NS(name='Y'), zConstructionAxis=_NS(name='Z'),
+            bRepBodies=_Coll([]), occurrences=_Coll([_e_sub_occ]),
+            rigidGroups=_NS(createInput=lambda *a: _NS(), add=lambda *a: _reg40('top_rg_new', 'RigidGroup')),
+        ),
+        timeline=_tl40b,
+        userParameters=_NS(count=0, itemByName=lambda n: None),
+        unitsManager=_NS(evaluateExpression=lambda e, u='mm': 1.0, isValidExpression=lambda e, u='mm': True),
+        findEntityByToken=lambda tok: [_ent_map40[tok]] if tok in _ent_map40 and _ent_map40[tok].isValid else [],
+    )
+    _old40b = {
+        'name': 'nested40', 'parameters': {}, 'timeline': [],
+        'components': [{
+            'id': 'sub', 'name': 'Sub',
+            'components': [
+                {'id': 'gc1', 'name': 'GC1', 'timeline': list(_box40)},
+                {'id': 'gc2', 'name': 'GC2', 'timeline': list(_box40)},
+            ],
+            'instances': [{'id': 'g1', 'component': 'gc1'}, {'id': 'g2', 'component': 'gc2'}],
+        }],
+        'instances': [{'id': 's1', 'component': 'sub'}],
+        'joints': [{'id': 'top_lock', 'type': 'rigid_group', 'parts': ['s1/g1', 's1/g2']}],
+    }
+    _new40b = {
+        'name': 'nested40', 'parameters': {}, 'timeline': [],
+        'components': [{
+            'id': 'sub', 'name': 'Sub',
+            'components': [{'id': 'gc1', 'name': 'GC1', 'timeline': list(_box40)}],
+            'instances': [{'id': 'g1', 'component': 'gc1'}],
+        }],
+        'instances': [{'id': 's1', 'component': 'sub'}],
+        'joints': [],
+    }
+    _prev40b = {
+        'n': 1, 'dsl': _old40b, 'group_name': 'VS v1', 'param_map': {},
+        'manifest': {
+            'root_steps': [],
+            'components': {
+                'sub': {
+                    'comp_token': 'sub_comp', 'group_name': None, 'occ_tokens': ['sub_occ'], 'occ_count': 1,
+                    'steps': [], 'has_sub': True, 'sub_occ_tree': {'g1': ('gc1_occ', {}), 'g2': ('gc2_occ', {})},
+                    'sub_manifest': {
+                        'components': {
+                            'gc1': {'comp_token': 'gc1_comp', 'group_name': None, 'occ_tokens': ['gc1_occ'], 'occ_count': 1,
+                                    'steps': [{'tokens': ['gc1_sk'], 'primary_token': 'gc1_sk', 'step_id': 's', 'is_sketch': True},
+                                              {'tokens': ['gc1_ex'], 'primary_token': 'gc1_ex', 'step_id': 'e', 'is_sketch': False}],
+                                    'has_sub': False, 'sub_occ_tree': {}},
+                            'gc2': {'comp_token': 'gc2_comp', 'group_name': None, 'occ_tokens': ['gc2_occ'], 'occ_count': 1,
+                                    'steps': [], 'has_sub': False, 'sub_occ_tree': {}},
+                        },
+                        'joint_tokens': [],
+                    },
+                },
+            },
+            'joints_group': None, 'joint_tokens': ['top_rg'],
+        },
+    }
+    dsl_mod.apply_delta(_des40b, _prev40b, _new40b, group_name='VS v2')
+    assert _del_order40 == [('RigidGroup', 'top_rg'), ('Occurrence', 'gc2_occ')], _del_order40
+
+    # 40c. _delta_timeline rolls markerPosition to max(tail_idxs)+1 BEFORE deleting tail_tokens
+    _marker_at_del40 = []
+    class _RollTL40:
+        def __init__(self, items):
+            self._items = list(items)
+            self.markerPosition = len(items)
+            self.timelineGroups = _NS(count=0, item=lambda i: None, add=lambda a, b: _NS(name=''))
+        @property
+        def count(self): return len(self._items)
+        def item(self, i): return self._items[i]
+        def moveToEnd(self): self.markerPosition = len(self._items)
+
+    _r_sk = _reg40('r_sk', 'Sketch')
+    _r_ex1 = _reg40('r_ex1', 'Extrude')
+    _r_down = _reg40('r_down', 'RigidGroup')
+    _rtl40 = _RollTL40([_NS(isGroup=False, entity=e) for e in (_r_sk, _r_ex1, _r_down)])
+    _orig_del40 = _r_ex1.deleteMe
+    def _spy_del_ex1(*a):
+        _marker_at_del40.append(_rtl40.markerPosition)
+        return _orig_del40(*a)
+    _r_ex1.deleteMe = _spy_del_ex1
+    _rdes40 = _NS(
+        designType=0,
+        rootComponent=_NS(
+            xYConstructionPlane=_NS(name='XY'), xZConstructionPlane=_NS(name='XZ'), yZConstructionPlane=_NS(name='YZ'),
+            xConstructionAxis=_NS(name='X'), yConstructionAxis=_NS(name='Y'), zConstructionAxis=_NS(name='Z'),
+            bRepBodies=_Coll([]),
+        ),
+        timeline=_rtl40,
+        userParameters=_NS(count=0, itemByName=lambda n: None),
+        unitsManager=_NS(evaluateExpression=lambda e, u='mm': 1.0, isValidExpression=lambda e, u='mm': True),
+        findEntityByToken=lambda tok: [_ent_map40[tok]] if tok in _ent_map40 and _ent_map40[tok].isValid else [],
+    )
+    _old40c = {'name': 'roll40', 'parameters': {}, 'timeline': list(_box40)}
+    _new40c = {'name': 'roll40', 'parameters': {}, 'timeline': [_box40[0]]}
+    _prev40c = {
+        'n': 1, 'dsl': _old40c, 'group_name': None, 'param_map': {},
+        'manifest': {
+            'root_steps': [
+                {'tokens': ['r_sk'], 'primary_token': 'r_sk', 'step_id': 's', 'is_sketch': True},
+                {'tokens': ['r_ex1'], 'primary_token': 'r_ex1', 'step_id': 'e', 'is_sketch': False},
+            ],
+            'components': {}, 'joints_group': None, 'joint_tokens': [],
+        },
+    }
+    dsl_mod.apply_delta(_rdes40, _prev40c, _new40c, group_name=None)
+    # Marker was rolled back to index 2 (just past r_ex1 at idx 1, BEFORE downstream r_down at idx 2) during delete!
+    assert _marker_at_del40 == [2], _marker_at_del40
+    assert _rtl40.markerPosition == 3
+
+    # 40d. Plugin-boundary required_live_sketches(): core backs up k without hardcoding 'profiles'/'project'
+    assert features.get_feature('extrude').required_live_sketches({'op': 'extrude', 'sketch': 'm', 'profiles': 'boss'}) == {'m'}
+    assert features.get_feature('extrude').required_live_sketches({'op': 'extrude', 'sketch': 'm', 'profiles': 'all'}) == set()
+    assert features.get_feature('revolve').required_live_sketches({'op': 'revolve', 'sketch': 'm', 'profiles': ['a', 'b']}) == {'m'}
+    assert features.get_feature('loft').required_live_sketches({'op': 'loft', 'sketches': ['m1', 'm2'], 'profiles': ['all', 'p2']}) == {'m2'}
+    assert features.get_feature('sketch').required_live_sketches({
+        'op': 'sketch', 'id': 's2', 'plane': 'xy',
+        'entities': [{'type': 'project', 'sketch': 'm', 'entity': 'h1'}],
+    }) == {'m'}
+    assert features.get_feature('sketch').required_live_sketches({
+        'op': 'sketch', 'id': 's2', 'plane': 'xy',
+        'entities': [{'type': 'project', 'sketch': 'm'}],
+    }) == set()
+finally:
+    for _k, _v in _saved_adsk40.items():
+        if _v is None:
+            sys.modules.pop(_k, None)
+        else:
+            sys.modules[_k] = _v
+
+# ── 41 & 42. Multi-profile master sketches (`profiles`) & `project` sketch entity ──
+_mp_valid41 = {
+    'name': 'master_sk_and_project',
+    'parameters': {'w': '80 mm', 'h': '50 mm', 't': '6 mm', 'boss_h': '8 mm'},
+    'timeline': [
+        {
+            'op': 'sketch', 'id': 'master', 'plane': 'xy',
+            'entities': [
+                {'type': 'center_rectangle', 'id': 'outer', 'center': [0, 0], 'width': 'w', 'height': 'h'},
+                {'type': 'center_rectangle', 'id': 'boss', 'center': [0, 0], 'width': '24 mm', 'height': '16 mm'},
+                {'type': 'circle', 'id': 'h1', 'center': [-30, 0], 'diameter': '5 mm'},
+                {'type': 'circle', 'id': 'h2', 'center': [30, 0], 'diameter': '5 mm'},
+            ],
+        },
+        {'op': 'extrude', 'id': 'plate', 'sketch': 'master', 'profiles': {'within': 'outer', 'exclude': ['h1', 'h2']}, 'distance': 't', 'mode': 'new_body'},
+        {'op': 'extrude', 'id': 'boss_ext', 'sketch': 'master', 'profiles': 'boss', 'from_offset': 't', 'distance': 'boss_h', 'mode': 'join'},
+        {'op': 'extrude', 'id': 'cbore', 'sketch': 'master', 'profiles': ['h1', 'h2'], 'from_offset': 't - 2 mm', 'distance': '2 mm', 'mode': 'cut'},
+        {'op': 'extrude', 'id': 'at_test', 'sketch': 'master', 'profiles': {'at': [0, 0]}, 'distance': '1 mm', 'mode': 'join'},
+        {
+            'op': 'sketch', 'id': 'proj_sk', 'plane': {'feature': 'boss_ext', 'faces': 'end'},
+            'entities': [
+                {'type': 'project', 'id': 'p_face', 'faces': {'feature': 'boss_ext', 'faces': 'end'}},
+                {'type': 'project', 'id': 'p_holes', 'sketch': 'master', 'entity': 'h1', 'construction': True},
+                {'type': 'project', 'id': 'p_sil', 'body': True, 'construction': True, 'linked': False},
+                {'type': 'project', 'id': 'p_cut', 'cut_edges': True, 'construction': True},
+                {'type': 'circle', 'id': 'c_new', 'center': [0, 0], 'diameter': '6 mm'},
+            ],
+        },
+        {'op': 'extrude', 'id': 'lip', 'sketch': 'proj_sk', 'profiles': 'p_face', 'distance': '2 mm', 'mode': 'join'},
+    ],
+}
+dsl_mod.validate(_mp_valid41)
+
+# Invalid profile & project specs must fail cleanly
+for _bad41, _msg41 in [
+    ([{'op': 'sketch', 'id': 's', 'plane': 'xy', 'entities': [{'type': 'circle', 'id': 'c1', 'center': [0, 0], 'diameter': '5 mm'}]},
+      {'op': 'extrude', 'sketch': 's', 'profiles': 'missing_id', 'distance': '5 mm', 'mode': 'new_body'}], 'unknown sketch entity'),
+    ([{'op': 'sketch', 'id': 's', 'plane': 'xy', 'entities': [{'type': 'circle', 'id': 'c1', 'center': [0, 0], 'diameter': '5 mm'}]},
+      {'op': 'extrude', 'sketch': 's', 'profiles': {'exclude': 'c1'}, 'distance': '5 mm', 'mode': 'new_body'}], 'at least one of'),
+    ([{'op': 'sketch', 'id': 's', 'plane': 'xy', 'entities': [{'type': 'project', 'faces': 'top', 'edges': 'top'}]}], 'exactly one'),
+    ([{'op': 'sketch', 'id': 's', 'plane': 'xy', 'entities': [{'type': 'project', 'faces': 'top', 'entity': 'x'}]}], 'only valid with project.sketch'),
+    ([{'op': 'sketch', 'id': 's', 'plane': 'xy', 'entities': [{'type': 'project', 'sketch': 'no_such_sk'}]}], 'unknown sketch'),
+]:
+    try:
+        dsl_mod.validate({'parameters': {}, 'timeline': _bad41})
+    except ValueError as _e41:
+        assert _msg41 in str(_e41), f'expected {_msg41!r} in {_e41}'
+    else:
+        raise AssertionError(f'expected ValueError containing {_msg41!r}')
+
+# Mock Fusion execution of multi-profile selection + project2 / projectCutEdges
+_saved_adsk41 = {k: sys.modules.get(k) for k in ('adsk', 'adsk.core', 'adsk.fusion')}
+try:
+    class _Col41:
+        def __init__(self, items=()):
+            self._items = list(items)
+        @staticmethod
+        def create(): return _Col41()
+        def add(self, x): self._items.append(x)
+        @property
+        def count(self): return len(self._items)
+        def item(self, i): return self._items[i]
+
+    _core41 = types.ModuleType('adsk.core')
+    _core41.ObjectCollection = _Col41
+    _core41.Point3D = _NS(create=lambda x=0, y=0, z=0: _P(x, y, z))
+    _core41.SurfaceTypes = _NS(PlaneSurfaceType=0, CylinderSurfaceType=1, ConeSurfaceType=2, SphereSurfaceType=3, TorusSurfaceType=4, NurbsSurfaceType=7)
+    _fusion41 = types.ModuleType('adsk.fusion')
+    _adsk41 = types.ModuleType('adsk')
+    _adsk41.core, _adsk41.fusion = _core41, _fusion41
+    sys.modules['adsk'], sys.modules['adsk.core'], sys.modules['adsk.fusion'] = _adsk41, _core41, _fusion41
+
+    def _mk_prof41(name, outer_curves, bb_xy, area):
+        lp = _NS(isOuter=True, profileCurves=_Col41([_NS(sketchEntity=c) for c in outer_curves]))
+        return _NS(
+            name=name, entityToken=f'tok_{name}',
+            profileLoops=_Col41([lp]),
+            boundingBox=_NS(minPoint=_P(bb_xy[0], bb_xy[1], 0), maxPoint=_P(bb_xy[2], bb_xy[3], 0)),
+            areaProperties=lambda: _NS(area=area),
+        )
+
+    _c_outer = [_NS(entityToken='co1'), _NS(entityToken='co2')]
+    _c_boss = [_NS(entityToken='cb1'), _NS(entityToken='cb2')]
+    _c_h1 = _NS(entityToken='ch1')
+    _c_h2 = _NS(entityToken='ch2')
+    _p_outer = _mk_prof41('outer', _c_outer, (-4, -2.5, 4, 2.5), 35.0)
+    _p_boss = _mk_prof41('boss', _c_boss, (-1.2, -0.8, 1.2, 0.8), 3.84)
+    _p_h1 = _mk_prof41('h1', [_c_h1], (-3.25, -0.25, -2.75, 0.25), 0.2)
+    _p_h2 = _mk_prof41('h2', [_c_h2], (2.75, -0.25, 3.25, 0.25), 0.2)
+    _sk41 = _NS(profiles=_Col41([_p_outer, _p_boss, _p_h1, _p_h2]))
+    _ctx41 = _NS(
+        sketch_entities={'master': {'outer': _c_outer, 'boss': _c_boss, 'h1': _c_h1, 'h2': _c_h2}},
+        sketch_pt_fns={'master': lambda a, b: _P(a, b, 0)},
+        cm=lambda v: float(str(v).replace('mm', '').strip()) / 10.0,
+    )
+    _sel_names = lambda sel: [p.name for p in dsl_mod.features._helpers.select_profiles(_sk41, sel, 'master', _ctx41)._items]
+    assert _sel_names('all') == ['outer', 'boss', 'h1', 'h2']
+    assert _sel_names('boss') == ['boss']
+    assert _sel_names(['h1', 'h2']) == ['h1', 'h2']
+    assert _sel_names({'within': 'outer', 'exclude': ['h1', 'h2']}) == ['outer', 'boss']
+    assert _sel_names({'at': [0, 0]}) == ['boss']  # tightest containing profile at origin!
+    assert _sel_names('largest') == ['outer']
+    assert _sel_names('smallest') == ['h1']
+
+    # Project entity execution: project2 (linked + construction) & projectCutEdges
+    _proj_calls41 = []
+    _proj_sk41 = _NS(
+        project2=lambda ents, linked: (_proj_calls41.append(('project2', len(ents), linked)), [_NS(isConstruction=False, entityToken='pc1'), _NS(isConstruction=False, entityToken='pc2')])[1],
+        projectCutEdges=lambda b: (_proj_calls41.append(('cut_edges', b.name)), [_NS(isConstruction=False, entityToken='pce1')])[1],
+    )
+    _b41 = _NS(name='MainBody', faces=_Col41([_NS(geometry=_NS(surfaceType=0, normal=_P(0, 0, 1)), pointOnFace=_P(0, 0, 1), boundingBox=_NS(minPoint=_P(-1, -1, 1), maxPoint=_P(1, 1, 1)))]))
+    _bctx41 = _NS(root=_NS(bRepBodies=_Col41([_b41])), sketches={'master': _sk41}, features={}, sketch_entities=_ctx41.sketch_entities)
+    _emap41 = {}
+    dsl_mod.features.entities.draw(_proj_sk41, {'type': 'project', 'id': 'p_top', 'faces': 'top', 'construction': True}, lambda x: str(x), _ctx41.cm, lambda a, b: _P(a, b, 0), _emap41, build_ctx=_bctx41)
+    assert _proj_calls41[-1] == ('project2', 1, True)
+    assert len(_emap41['p_top']) == 2 and all(c.isConstruction is True for c in _emap41['p_top'])
+    dsl_mod.features.entities.draw(_proj_sk41, {'type': 'project', 'id': 'p_sk', 'sketch': 'master', 'entity': 'h1', 'linked': False}, lambda x: str(x), _ctx41.cm, lambda a, b: _P(a, b, 0), _emap41, build_ctx=_bctx41)
+    assert _proj_calls41[-1] == ('project2', 1, False)
+    dsl_mod.features.entities.draw(_proj_sk41, {'type': 'project', 'id': 'p_ce', 'cut_edges': True}, lambda x: str(x), _ctx41.cm, lambda a, b: _P(a, b, 0), _emap41, build_ctx=_bctx41)
+    assert _proj_calls41[-1] == ('cut_edges', 'MainBody') and 'p_ce' in _emap41
+finally:
+    for _k, _v in _saved_adsk41.items():
+        if _v is None:
+            sys.modules.pop(_k, None)
+        else:
+            sys.modules[_k] = _v
+
+# ── 43. Build AutoSave deferral, re-entrant tool/save safety, and stale manifest trimming ──
+# 43a. _BuildExecute defers Fusion AutoSave/RecoveryBackup + cancels documentSaving mid-build,
+#      and restores exact user preferences on both success and failure.
+_gp43 = _NS(automaticRecoveryBackupInterval=5, isAutomaticVersioningEnabled=True)
+_saved_prefs43 = getattr(e2e_app, 'preferences', None)
+_saved_exec43 = e2e.dsl.execute
+_saved_pal43 = H.palettes.get('VibeShaper_Palette')
+_mid43 = {}
+try:
+    e2e_app.preferences = _NS(generalPreferences=_gp43)
+    if _saved_pal43 is not None:
+        _saved_pal43.isVisible = False  # force ProgressDialog ownership during build
+    H.progress_dialog.clear()
+    _doc_des43 = H.Design()
+    _saved_h_des43 = H.design
+    _saved_ap43 = e2e_app.activeProduct
+    H.design = _doc_des43
+    e2e_app.activeProduct = _doc_des43
+    e2e._store(reload=True)
+    _c43 = e2e._store().ensure_active()
+    _t43 = _c43.add_assistant_turn('json')
+    _d43 = {
+        'name': 'autosave_guard',
+        'parameters': {'w': '20 mm'},
+        'timeline': [
+            {'op': 'sketch', 'id': 's1', 'plane': 'xy',
+             'entities': [{'type': 'circle', 'center': [0, 0], 'diameter': 'w'}]},
+            {'op': 'extrude', 'id': 'e1', 'sketch': 's1', 'distance': '10 mm', 'mode': 'new_body'},
+        ],
+    }
+
+    def _spy_exec43(design, d, group_name='VibeShaper', comp=None, progress=None, base_dir=None):
+        if progress:
+            progress(1, 2, 'extrude e1')
+        _mid43['interval'] = _gp43.automaticRecoveryBackupInterval
+        _mid43['auto_ver'] = _gp43.isAutomaticVersioningEnabled
+        # Simulate Fusion's documentSaving event firing mid-build
+        _sa = _NS(isOperationCancelled=False, cancelReason='')
+        e2e._DocumentSaving().notify(_sa)
+        _mid43['save_cancelled'] = _sa.isOperationCancelled
+        _mid43['save_reason'] = _sa.cancelReason
+        # 43b. Re-entrant read-only MCP tool + _SaveLater during adsk.doEvents() mid-build
+        _hides_before = sum(1 for ev in H.progress_dialog if ev == ('hide',))
+        _attr_before = _doc_des43.attributes.itemByName(e2e.ATTR_GROUP, e2e.ATTR_NAME)
+        _attr_val_before = _attr_before.value if _attr_before else None
+        _re_slot = {'event': threading.Event(), 'result': None, 'on_progress': None, 'last_activity': time.time()}
+        e2e._handle_service_op('tool', {'name': 'get_overview', 'args': {}}, _re_slot)
+        e2e._SaveLater().notify(_NS())
+        _hides_after = sum(1 for ev in H.progress_dialog if ev == ('hide',))
+        _attr_after = _doc_des43.attributes.itemByName(e2e.ATTR_GROUP, e2e.ATTR_NAME)
+        _attr_val_after = _attr_after.value if _attr_after else None
+        _mid43['clobbered_dialog'] = (_hides_after > _hides_before)
+        _mid43['wrote_attr_mid_build'] = (_attr_val_after != _attr_val_before)
+        return _saved_exec43(design, d, group_name=group_name, comp=comp, progress=progress)
+
+    e2e.dsl.execute = _spy_exec43
+    e2e._new_job(_c43, _t43, provider_id='-', model='', messages=None, dsl=_d43, replace=False)
+    H.run_build()
+
+    assert _mid43['interval'] == 120, f"expected recovery interval deferred to 120 during build, got {_mid43['interval']}"
+    assert _mid43['auto_ver'] is False, 'expected automatic versioning disabled during build'
+    assert _mid43['save_cancelled'] is True and _mid43['save_reason'], 'expected documentSaving canceled mid-build'
+    assert _mid43['clobbered_dialog'] is False, 're-entrant tool must not close active build ProgressDialog'
+    assert _mid43['wrote_attr_mid_build'] is False, 're-entrant _SaveLater must not write design.attributes mid-build'
+    # Restored after build finishes, and deferred save drains cleanly onto design.attributes!
+    assert _gp43.automaticRecoveryBackupInterval == 5, _gp43.automaticRecoveryBackupInterval
+    assert _gp43.isAutomaticVersioningEnabled is True
+    _sa_after = _NS(isOperationCancelled=False, cancelReason='')
+    e2e._DocumentSaving().notify(_sa_after)
+    assert _sa_after.isOperationCancelled is False
+    H.pump(lambda: _doc_des43.attributes.itemByName(e2e.ATTR_GROUP, e2e.ATTR_NAME) is not None)
+    assert _doc_des43.attributes.itemByName(e2e.ATTR_GROUP, e2e.ATTR_NAME) is not None
+
+    # Preferences & save guard must ALSO restore cleanly when a build raises an exception
+    def _fail_exec43(*a, **kw):
+        assert _gp43.automaticRecoveryBackupInterval == 120
+        assert _gp43.isAutomaticVersioningEnabled is False
+        raise RuntimeError('simulated build failure')
+
+    e2e.dsl.execute = _fail_exec43
+    _t43f = _c43.add_assistant_turn('json')
+    e2e._new_job(_c43, _t43f, provider_id='-', model='', messages=None, dsl=_d43, replace=False)
+    H.run_build()
+    assert _gp43.automaticRecoveryBackupInterval == 5
+    assert _gp43.isAutomaticVersioningEnabled is True
+    _sa_after_fail = _NS(isOperationCancelled=False, cancelReason='')
+    e2e._DocumentSaving().notify(_sa_after_fail)
+    assert _sa_after_fail.isOperationCancelled is False
+finally:
+    e2e.dsl.execute = _saved_exec43
+    H.design = _saved_h_des43
+    e2e_app.activeProduct = _saved_ap43
+    if _saved_prefs43 is None:
+        if hasattr(e2e_app, 'preferences'):
+            delattr(e2e_app, 'preferences')
+    else:
+        e2e_app.preferences = _saved_prefs43
+    if _saved_pal43 is not None:
+        _saved_pal43.isVisible = True
+    e2e._store(reload=True)
+
+# 43c. Chat.add_version() strips stale manifest blobs from non-current versions to keep design.attributes lean
+_c43m = chat_mod.Chat(title='ManifestTrim')
+_c43m.add_version({'parameters': {}, 'timeline': []}, 'json', manifest={'root_steps': [{'tokens': ['t1']}]})
+assert 'manifest' in _c43m.versions[0]
+_c43m.add_version({'parameters': {}, 'timeline': []}, 'json', manifest={'root_steps': [{'tokens': ['t2']}]})
+assert 'manifest' not in _c43m.versions[0], 'older version should drop stale manifest blob'
+assert _c43m.versions[1]['manifest'] == {'root_steps': [{'tokens': ['t2']}]}
+# Loading legacy store data with manifests on older versions also strips them on serialize
+_c43_leg = chat_mod.Chat.from_dict({
+    'id': 'leg1', 'title': 'Legacy', 'current': 2,
+    'versions': [
+        {'n': 1, 'dsl': {'parameters': {}, 'timeline': []}, 'manifest': {'root_steps': [{'tokens': ['old']}]}},
+        {'n': 2, 'dsl': {'parameters': {}, 'timeline': []}, 'manifest': {'root_steps': [{'tokens': ['cur']}]}},
+    ],
+})
+assert 'manifest' not in _c43_leg.to_dict()['versions'][0]
+assert 'manifest' in _c43_leg.to_dict()['versions'][1]
+
+# ── 44. Fusion 2 MiB Attribute limit: compress+chunk storage, compact JSON turns, and Refs pruning ──
+# 44a. Multi-MB store (reproducing MIniCNC-Frame > 2,097,152 B SegmentSaver crash) never exceeds 256 KiB/attr
+_saved_h_des44 = H.design
+_saved_ap44 = e2e_app.activeProduct
+try:
+    _des44 = H.Design()
+    H.design = _des44
+    e2e_app.activeProduct = _des44
+    # Create >2.2 MiB store including high-entropy opaque tokens so even zlib output requires chunking
+    _rng44 = __import__('random').Random(44)
+    _toks44 = {f'f{i}': ''.join(_rng44.choices('0123456789abcdefABCDEF+/', k=320)) for i in range(1400)}
+    _big_st44 = chat_mod.ChatStore()
+    _big_st44.tool_state['design'] = {'refs': {'ids': _toks44, 'next': {'f': 1401}}}
+    _c44 = _big_st44.new_chat()
+    _c44.add_user_turn('frame assembly')
+    _c44.add_assistant_turn('json', status='done', version=1)
+    for _vi in range(1, 9):
+        _c44.add_version(
+            {'name': '01 - PCB Mill Frame', 'parameters': {f'p{_k}': f'{_k} mm' for _k in range(120)},
+             'timeline': [{'op': 'sketch', 'id': f's{_k}', 'plane': 'xy',
+                           'entities': [{'type': 'circle', 'center': [_k, 0], 'diameter': '10 mm'}]}
+                          for _k in range(80)]},
+            'json', group_name=f'VS v{_vi}',
+            manifest={'root_steps': [{'tokens': [f'tok_{_vi}_{_k}' * 8]} for _k in range(80)]},
+        )
+    assert len(_big_st44.to_json().encode('utf-8')) > 500_000  # large store
+    e2e._ctx['store'] = _big_st44
+    e2e._save_store()
+
+    # Every single Fusion attribute MUST stay <= 256 KiB (well below Fusion's 2 MiB SegmentSaver limit!)
+    _vs_attrs44 = {n: a.value for (g, n), a in _des44.attributes.d.items() if g == e2e.ATTR_GROUP}
+    assert _vs_attrs44 and all(len(v.encode('utf-8')) <= 256 * 1024 for v in _vs_attrs44.values()), (
+        {k: len(v.encode('utf-8')) for k, v in _vs_attrs44.items()}
+    )
+    assert len(_vs_attrs44) >= 2, 'high-entropy payload should span multiple <=256 KiB chunks'
+
+    # Lossless round-trip reload via _store(reload=True)
+    _reloaded44 = e2e._store(reload=True)
+    assert _reloaded44.active().id == _c44.id and len(_reloaded44.active().versions) == 8
+    assert _reloaded44.tool_state['design']['refs']['ids']['f99'] == _toks44['f99']
+
+    # Shrinking store cleans up stale higher chunk attributes (chats.1, chats.2, ...)
+    _reloaded44.tool_state['design'] = {'refs': {'ids': {}, 'next': {}}}
+    _reloaded44.active().versions = _reloaded44.active().versions[-1:]
+    e2e._save_store()
+    _shrunk_attrs44 = [n for (g, n) in _des44.attributes.d if g == e2e.ATTR_GROUP]
+    assert _shrunk_attrs44 == [e2e.ATTR_NAME], _shrunk_attrs44
+
+    # Self-healing legacy oversized (>256 KiB) uncompressed attribute on document open/reload
+    _des44_leg = H.Design()
+    _legacy_raw44 = _big_st44.to_json()
+    _des44_leg.attributes.add(e2e.ATTR_GROUP, e2e.ATTR_NAME, _legacy_raw44)
+    H.design = _des44_leg
+    e2e_app.activeProduct = _des44_leg
+    _healed44 = e2e._store(reload=True)
+    assert _healed44.active().id == _c44.id
+    H.pump(lambda: True)
+    _healed_attrs44 = {n: a.value for (g, n), a in _des44_leg.attributes.d.items() if g == e2e.ATTR_GROUP}
+    assert all(len(v.encode('utf-8')) <= 256 * 1024 for v in _healed_attrs44.values()), (
+        {k: len(v.encode('utf-8')) for k, v in _healed_attrs44.items()}
+    )
+finally:
+    H.design = _saved_h_des44
+    e2e_app.activeProduct = _saved_ap44
+    e2e._store(reload=True)
+
+# 44b. Compact JSON user turns: don't duplicate 90 KB raw JSON into turn['text']
+_big_asm44 = {
+    'name': '01 - PCB Mill Frame & Electronics',
+    'parameters': {f'p{i}': f'{i} mm' for i in range(50)},
+    'timeline': [],
+    'components': [{
+        'id': 'sub', 'name': 'Sub',
+        'timeline': [{'op': 'sketch', 'id': f's{i}', 'plane': 'xy',
+                      'entities': [{'type': 'circle', 'center': [i, 0], 'diameter': '4 mm'}]}
+                     for i in range(60)],
+    }],
+    'instances': [{'id': 'sub1', 'component': 'sub'}],
+}
+_big_raw44 = json.dumps(_big_asm44)
+assert len(_big_raw44) > 5000
+_c44b = chat_mod.Chat()
+_u44b = _c44b.add_user_turn(_big_raw44)
+assert _u44b['is_json'] is True and len(_u44b['text']) < 300, len(_u44b['text'])
+_u44b_meta = json.loads(_u44b['text'])
+assert _u44b_meta['name'] == '01 - PCB Mill Frame & Electronics' and _u44b_meta['steps'] == 60, _u44b_meta
+# Legacy chat with raw 90 KB JSON user turn compacts on to_dict()
+_c44b_leg = chat_mod.Chat.from_dict({
+    'id': 'leg44', 'title': 'Leg', 'turns': [{'id': 't1', 'role': 'user', 'text': _big_raw44, 'is_json': True}],
+})
+assert len(_c44b_leg.to_dict()['turns'][0]['text']) < 300
+
+# 44c. tools/design.py Refs.prune(design) drops dead entity tokens while keeping live IDs & monotonic counters
+_reg44c = {}
+_root44c = _Ent(_reg44c, 'tok-r44', 'adsk::fusion::Component', name='Root',
+                bRepBodies=_Coll([]), sketches=_Coll([]), constructionPlanes=_Coll([]),
+                occurrences=_Coll([]), allOccurrences=_Coll([]))
+_b44c = _Ent(_reg44c, 'tok-b44-live', 'adsk::fusion::BRepBody', name='LiveBody', isSolid=True, isVisible=True,
+             boundingBox=_NS(minPoint=_P(0, 0, 0), maxPoint=_P(1, 1, 1)), area=6.0, volume=1.0,
+             faces=_Coll([]), edges=_Coll([]))
+_root44c.bRepBodies = _Coll([_b44c])
+_des44c = _NS(
+    rootComponent=_root44c, designIntent=0, parentDocument=_NS(name='Doc44', creationId='c44', dataFile=None),
+    unitsManager=_NS(defaultLengthUnits='mm'), userParameters=_Coll([]), timeline=_Coll([]),
+    findEntityByToken=lambda tok: _Coll([_reg44c[tok]] if tok in _reg44c else []),
+)
+_refs44c_data = {
+    'ids': {'b1': 'tok-b44-live', **{f'f{i}': f'tok-dead-{i}' for i in range(1, 251)}},
+    'next': {'b': 2, 'f': 251},
+}
+_refs44c = dt.Refs(_refs44c_data)
+dt.get_overview(dt.Context(_des44c, _refs44c), {})
+assert _refs44c.ids == {'b1': 'tok-b44-live'}, len(_refs44c.ids)
+assert _refs44c.next['f'] == 251  # monotonic counter preserved
 
 print('ok')
