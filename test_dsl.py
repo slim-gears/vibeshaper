@@ -463,6 +463,73 @@ assert isinstance(r_oai, providers.Reply) and r_oai.tool_calls[0].name == 'get_b
 assert _osent[-1]['messages'][-1]['role'] == 'user' and _osent[-1]['messages'][-1]['content'][1]['image_url']['url'].startswith('data:image/png;base64,QUJD')
 os.environ.update(_oai_env)
 
+# Hosted presets: opening the model menu must not use an ambient key without opt-in.
+assert all_provs[0] is ollama
+for _pid, _env, _base, _model in (
+        ('cheaperinference', 'CHEAPER_INFERENCE_API_KEY', 'https://api.cheaperinference.com/v1', 'deepseek-v4.1-flash'),
+        ('freeai', 'FREEAI_API_KEY', 'https://www.freeai.com/api/v1', 'auto/coding:free')):
+    _preset = providers.get_provider(_pid)
+    assert _preset and not _preset.multiple
+    assert _preset.instance_names({}) == (_preset.name, _preset.short_name)
+    _fields = _preset.get_settings_schema()
+    assert [(f.key, f.type) for f in _fields] == [('api_key', 'secret'), ('key_fallback', 'select')]
+    _values = clean_values(_fields, {'base_url': 'https://other.example/v1'})
+    assert _values == {'api_key': '', 'key_fallback': 'none'}
+    with unittest.mock.patch.dict(os.environ, {'OPENAI_API_KEY': 'other', 'FREEAI_API_KEY': 'freeai',
+                                               'CHEAPER_INFERENCE_API_KEY': 'cheaperinference'}):
+        assert not _preset.is_configured(_values)
+        assert not _preset.is_configured(clean_values(_fields, {'key_fallback': 'false'}))
+        _values = clean_values(_fields, {'key_fallback': 'env'})
+        with unittest.mock.patch.dict(os.environ, {_env: '   '}), unittest.mock.patch('urllib.request.urlopen') as _http:
+            assert not _preset.is_configured(_values)
+            for _run in (lambda: _preset.list_models(_values), lambda: _preset.generate(_model, [], _values)):
+                try:
+                    _run()
+                    raise AssertionError('expected missing provider key')
+                except ValueError as e:
+                    assert _preset.name in str(e)
+            _http.assert_not_called()
+
+        _values['base_url'] = 'https://other.example/v1'
+        _catalog = {'data': [{'id': 'unrelated'}, {'id': _model}]}
+        with unittest.mock.patch('urllib.request.urlopen', return_value=_Resp(body=_catalog)) as _http:
+            assert _preset.list_models(_values) == [ModelInfo(_model, tools=True)]
+            _req = _http.call_args.args[0]
+            assert _req.full_url == _base + '/models'
+            assert _req.unredirected_hdrs['Authorization'] == 'Bearer ' + _pid
+        with unittest.mock.patch('urllib.request.urlopen', return_value=_Resp(body={'data': []})):
+            try:
+                _preset.list_models(_values)
+                raise AssertionError('expected unavailable model')
+            except RuntimeError as e:
+                assert _model in str(e)
+
+        _values['api_key'] = '  saved  '
+        with unittest.mock.patch('urllib.request.urlopen', return_value=_Resp(lines=_oai_tc_sse)) as _http:
+            _msgs = [{'role': 'user', 'content': 'check'}]
+            _opts = GenerateOptions(tools=[providers.ToolDef('get_body', 'inspect')])
+            _reply = _preset.generate(_model, _msgs, _values, _opts, log=lambda *_: None)
+            assert _reply.tool_calls[0].arguments == {'id': 'b1'}
+            _req = _http.call_args.args[0]
+            assert _req.full_url == _base + '/chat/completions'
+            assert _req.unredirected_hdrs['Authorization'] == 'Bearer saved'
+            _body = json.loads(_req.data)
+            assert _body['model'] == _model and _body['messages'] == _msgs and _body['stream'] is True
+            assert _body['tools'][0]['function']['name'] == 'get_body'
+        _delta = {'choices': [{'delta': {'content': json.dumps(_DISC)}}]}
+        _answer = _Resp(lines=[b'data: ' + json.dumps(_delta).encode(), b'data: [DONE]'])
+        with unittest.mock.patch('urllib.request.urlopen', return_value=_answer) as _http:
+            assert llm.generate(_pid, _values, _model, llm.new_conversation('A disc'), log=lambda *_: None) == _DISC
+            assert json.loads(_http.call_args.args[0].data)['response_format'] == {'type': 'json_object'}
+        with unittest.mock.patch('urllib.request.urlopen') as _http:
+            for _mid, _messages in [('unknown', []), (_model, [{'role': 'user', 'images': [{'data': 'abc'}]}])]:
+                try:
+                    _preset.generate(_mid, _messages, _values)
+                    raise AssertionError('expected unsupported input')
+                except ValueError as e:
+                    assert _preset.name in str(e)
+            _http.assert_not_called()
+
 # --- Anthropic plugin
 anthropic_prov = providers.get_provider('anthropic')
 _ant_env = {k: os.environ.pop(k) for k in ('ANTHROPIC_API_KEY',) if k in os.environ}
@@ -2797,6 +2864,8 @@ assert any(p.short_name == 'STALE' for p in addin.providers.get_all_providers())
 addin._reload_providers()
 assert not any(p.short_name == 'STALE' for p in addin.providers.get_all_providers())
 assert addin.providers.get_all_providers()[0].__class__.__mro__[1] is addin.providers.BaseProvider
+for _pid in ('cheaperinference', 'freeai'):
+    assert isinstance(addin.providers.get_provider(_pid), addin.providers.BaseProvider)
 # ...and the same for tool plugins
 for _k in addin.toolbox.get_all_toolkits():
     type(_k).prompt = 'STALE'
