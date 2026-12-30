@@ -174,18 +174,21 @@ class OpenAIProvider(BaseProvider):
             h['Content-Type'] = 'application/json'
         return h
 
+    def _request(self, url, values, data=None):
+        return urllib.request.Request(url, data, self._headers(values, json_body=data is not None))
+
     def list_models(self, values: Dict[str, Any], timeout: float = 5.0) -> List[ModelInfo]:
         base = self._base_url(values)
         if not self.is_configured(values):
-            raise ValueError('Add an OpenAI API key first.')
-        req = urllib.request.Request(f'{base}/models', headers=self._headers(values))
+            raise ValueError(f'Add an API key for {self.name} first.')
+        req = self._request(f'{base}/models', values)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode('utf-8'))
         except urllib.error.HTTPError as e:
-            raise RuntimeError(f'OpenAI: {_api_error(e)}')
+            raise RuntimeError(f'{self.name}: {_api_error(e)}')
         except urllib.error.URLError as e:
-            raise RuntimeError(f'OpenAI network error: {e.reason}')
+            raise RuntimeError(f'{self.name} network error: {e.reason}')
         out = []
         for m in data.get('data', []):
             mid = str(m.get('id') or '').strip()
@@ -208,7 +211,7 @@ class OpenAIProvider(BaseProvider):
     ):
         opts = options or GenerateOptions()
         if not self.is_configured(values):
-            raise ValueError('OpenAI API key is missing. Add it in Settings → OpenAI.')
+            raise ValueError(f'{self.name} API key is missing. Add it in Settings → {self.name}.')
         base = self._base_url(values)
         url = f'{base}/chat/completions'
         _, can_think = _model_caps(model)
@@ -239,8 +242,7 @@ class OpenAIProvider(BaseProvider):
             payload['response_format'] = {'type': 'json_object'}
 
         def open_stream():
-            req = urllib.request.Request(url, json.dumps(payload).encode('utf-8'),
-                                         self._headers(values, json_body=True))
+            req = self._request(url, values, json.dumps(payload).encode('utf-8'))
             return urllib.request.urlopen(req, timeout=300)
 
         try:
@@ -267,13 +269,13 @@ class OpenAIProvider(BaseProvider):
                     payload.pop('tools', None)
                     resp = open_stream()
                 else:
-                    raise RuntimeError(f'OpenAI: {msg}')
+                    raise RuntimeError(f'{self.name}: {msg}')
         except urllib.error.HTTPError as e:
-            raise RuntimeError(f'OpenAI: {_api_error(e)}')
+            raise RuntimeError(f'{self.name}: {_api_error(e)}')
         except urllib.error.URLError as e:
             if stop_event and stop_event.is_set():
                 raise InterruptedError('Generation cancelled by user')
-            raise RuntimeError(f'OpenAI network error: {e.reason}')
+            raise RuntimeError(f'{self.name} network error: {e.reason}')
 
         out, thinking = [], 0
         tc_by_idx: Dict[int, Dict[str, str]] = {}
@@ -297,7 +299,7 @@ class OpenAIProvider(BaseProvider):
                     chunk = json.loads(data_json)
                     if 'error' in chunk and chunk['error']:
                         err = chunk['error']
-                        raise RuntimeError(f"OpenAI: {err.get('message', err) if isinstance(err, dict) else err}")
+                        raise RuntimeError(f"{self.name}: {err.get('message', err) if isinstance(err, dict) else err}")
                     choices = chunk.get('choices') or []
                     if not choices:
                         continue
@@ -338,9 +340,9 @@ class OpenAIProvider(BaseProvider):
 
         res_text = ''.join(out)
         if calls:
-            log(f'VibeShaper: OpenAI asked for {len(calls)} tool calls (thinking {thinking} chars)')
+            log(f'VibeShaper: {self.name} asked for {len(calls)} tool calls (thinking {thinking} chars)')
             return Reply(res_text, calls)
         if not res_text:
-            raise RuntimeError('OpenAI returned an empty response')
-        log(f'VibeShaper: got {len(res_text)} chars from OpenAI (thinking {thinking} chars)')
+            raise RuntimeError(f'{self.name} returned an empty response')
+        log(f'VibeShaper: got {len(res_text)} chars from {self.name} (thinking {thinking} chars)')
         return res_text

@@ -127,6 +127,17 @@ VibeShaper keeps your settings (including API keys) and its logs in your user fo
 1. Open **Settings → OpenAI** and paste your **API key** (or export `OPENAI_API_KEY`), and optionally set a custom **Base URL** (e.g. OpenRouter, DeepSeek, Groq, LM Studio, vLLM) and **Name**.
 2. Click **Add provider** on the OpenAI settings page to connect multiple OpenAI-compatible endpoints simultaneously — each appears as its own collapsible group in the model menu.
 
+### Using Cheaper Inference or FreeAI
+1. Open **Settings** and choose the provider. Paste its key, or leave it blank and select the environment variable under **When the key is empty**.
+2. Click **Test connection** to check whether the model is listed for your key. Pick it from the model menu to use it.
+
+| Provider | Environment variable | Model |
+|---|---|---|
+| [Cheaper Inference](https://www.cheaperinference.com/docs) | `CHEAPER_INFERENCE_API_KEY` | `deepseek-v4.1-flash` (paid per token) |
+| [FreeAI](https://www.freeai.com/docs) | `FREEAI_API_KEY` | `auto/coding:free` (the underlying model may change) |
+
+Both presets support text and design tools. They don't send viewport images. Your prompt, chat history and design details go to the selected service. Some FreeAI backends may train on inputs. Check the [privacy policy](https://www.freeai.com/privacy) before sharing a design.
+
 ### Using Anthropic Claude
 1. Obtain an API key from the [Anthropic Console](https://console.anthropic.com).
 2. Open **Settings → Anthropic Claude** and paste your **Anthropic API key** (or export `ANTHROPIC_API_KEY`).

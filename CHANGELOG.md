@@ -4,6 +4,9 @@ All notable changes to VibeShaper (called PromptCAD up to 0.2.0). The format fol
 
 ## [Unreleased]
 
+### Added
+- Cheaper Inference and FreeAI presets for text prompts and design tools, with separate API keys in Settings.
+
 ## [0.13.0]
 
 ### Added
